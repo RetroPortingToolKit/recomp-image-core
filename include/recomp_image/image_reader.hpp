@@ -26,6 +26,7 @@ namespace recomp_image {
 
 struct CHDState;
 class CompressedIso;
+class NintendoDisc;
 
 /**
  * Information about a file entry in the ISO filesystem
@@ -106,11 +107,43 @@ public:
 
     /**
      * Open an ISO/BIN file for reading
-     * @param filename Path to .iso, .bin, .img, .car, .cue, or .chd file, or a
-     *        CISO/ZISO compressed ISO (selected by its magic, any extension)
-     * @return true if opened successfully, false otherwise
+     * @param filename Path to .iso, .bin, .img, .car, .cue, or .chd file, a
+     *        CISO/ZISO compressed ISO, or a GameCube disc (GCM, GameCube CISO,
+     *        GCZ, WIA, RVZ, NKit); containers are selected by content
+     * @return true if opened successfully, false otherwise (see GetOpenError)
      */
     bool Open(const std::string& filename);
+
+    /**
+     * Writable directory where a verified NKit restore is recorded so later
+     * opens of the unchanged file skip the full CRC32 pass (see
+     * NintendoDisc::Options). Applies to subsequent Open() calls.
+     */
+    void SetVerificationCache(const std::string& directory) { verification_cache_ = directory; }
+
+    /** Reason the last Open() failed, empty after a successful Open(). */
+    const std::string& GetOpenError() const { return open_error_; }
+
+    /**
+     * Byte-addressed reads over the cooked 2048-byte user-data view (byte
+     * offset = LBA * 2048 + offset in sector). GameCube discs and CISO/ZISO
+     * images expose their exact logical size, which may end mid-sector.
+     */
+    uint64_t GetByteSize();
+    bool ReadBytes(uint64_t offset, uint8_t* buffer, size_t count);
+
+    /** Short container name: bin (raw sectors, incl. CUE), iso, chd, ciso, ziso,
+     *  or NintendoDisc::container_name() for a GameCube disc; "" when closed. */
+    const char* GetContainerName() const;
+
+    /**
+     * Check a mounted NKit restore against its recorded CRC32 (streams the
+     * disc); throws std::runtime_error on mismatch. No-op for other images.
+     */
+    void VerifyRestore();
+
+    /** The mounted GameCube disc, or nullptr for other images. */
+    const NintendoDisc* GetNintendoDisc() const { return nintendo_.get(); }
 
     /**
      * Sector geometry of the first stored file behind an image, decided the
@@ -273,6 +306,9 @@ private:
     uint32_t disc_sector_count_ = 0;    // BIN/CUE: end of the last span
     std::unique_ptr<CHDState> chd_; // present only for a directly mounted CHD
     std::unique_ptr<CompressedIso> cso_; // present only for a CISO/ZISO image
+    std::unique_ptr<NintendoDisc> nintendo_; // present only for a GameCube disc
+    std::string open_error_;
+    std::string verification_cache_;
     std::unordered_map<uint32_t, std::array<uint8_t, 12>> subq_replacements_;
 };
 

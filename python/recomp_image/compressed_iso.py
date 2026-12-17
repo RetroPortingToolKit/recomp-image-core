@@ -86,13 +86,26 @@ def inflate_raw_block(data, size):
     return out
 
 
+def is_gamecube_ciso(header):
+    """True for a GameCube sparse CISO header (needs 8 bytes).
+
+    PSP CISO and GameCube CISO share the magic. Bytes 4-7 hold the PSP header
+    size (0x18, or 0 from early writers) or the GameCube block size, which is
+    never 0 or 0x18.
+    """
+    if len(header) < 8 or header[:4] != b'CISO':
+        return False
+    return struct.unpack_from('<I', header, 4)[0] not in (0, HEADER)
+
+
 def probe(path):
-    """True when ``path`` starts with a CISO or ZISO magic."""
+    """True for a ZISO magic, or a CISO magic that is not a GameCube CISO."""
     try:
         with open(path, 'rb') as stream:
-            return stream.read(4) in (b'CISO', b'ZISO')
+            header = stream.read(8)
     except OSError:
         return False
+    return header[:4] == b'ZISO' or (header[:4] == b'CISO' and not is_gamecube_ciso(header))
 
 
 class IsoImage:
@@ -106,7 +119,10 @@ class IsoImage:
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError('Choose a disc image file')
             self.source_size = info.st_size
-            magic = self.file.read(4)
+            header = self.file.read(8)
+            magic = header[:4]
+            if is_gamecube_ciso(header):
+                raise ValueError('GameCube CISO is not a PSP compressed ISO; open it as a Nintendo disc')
             if magic in (b'CISO', b'ZISO'):
                 self._open_container(magic)
             else:

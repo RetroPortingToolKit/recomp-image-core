@@ -200,5 +200,30 @@ class CompressedIsoTest(unittest.TestCase):
         rejected(bytes(bad_lz4), at_open=False)
 
 
+class CisoRoutingTest(unittest.TestCase):
+    """PSP CISO and GameCube sparse CISO share a magic; bytes 4-7 decide."""
+
+    def test_routing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            logical = volume(8)
+            for header_size in (0x18, 0):
+                path = root / ('psp-%d.cso' % header_size)
+                path.write_bytes(build(logical, header_size=header_size))
+                self.assertTrue(probe(path))
+                with open_image(path) as image:
+                    self.assertEqual(image.format, 'ciso1')
+                    self.assertEqual(image.read(0, len(logical)), logical)
+            gamecube = bytearray(0x8000)
+            gamecube[:4] = b'CISO'
+            struct.pack_into('<I', gamecube, 4, 0x200000)
+            gamecube[8] = 1
+            path = root / 'game.ciso'
+            path.write_bytes(bytes(gamecube) + bytes(0x200000))
+            self.assertFalse(probe(path))
+            with self.assertRaisesRegex(ValueError, 'GameCube CISO'):
+                IsoImage(path)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -15,7 +15,8 @@ class CompressedIso {
 public:
     enum class Format { Ciso1, Ciso2, Ziso };
     explicit CompressedIso(const std::filesystem::path &path);
-    // True when the file starts with a CISO or ZISO magic. Never throws.
+    // True when the file starts with a ZISO magic, or a CISO magic that is not
+    // a GameCube sparse CISO (see is_gamecube_ciso_header). Never throws.
     static bool probe(const std::filesystem::path &path) noexcept;
     Format format() const { return format_; }
     uint64_t size() const { return size_; }
@@ -40,9 +41,15 @@ private:
     uint64_t cached_ = UINT64_MAX;
 };
 
+// "CISO" is shared by the PSP block-compressed format and the GameCube sparse
+// format. Bytes 4-7 are the PSP header size (0x18, or 0 from early writers)
+// or the GameCube block size (never 0 or 0x18), so they decide the format.
+// True for a GameCube CISO header; needs at least 8 bytes.
+bool is_gamecube_ciso_header(const unsigned char *header, size_t size) noexcept;
+
 // A cooked 2048-byte disc image: a plain ISO file or any CompressedIso format,
 // selected by content (magic), never by file name. A partial trailing sector
-// is not addressable.
+// is not addressable. A GameCube CISO is rejected (open it as NintendoDisc).
 class IsoImage {
 public:
     static constexpr uint32_t kSectorSize = 2048;

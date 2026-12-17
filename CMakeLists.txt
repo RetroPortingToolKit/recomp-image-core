@@ -21,17 +21,64 @@ if(NOT TARGET chdr-static)
   FetchContent_MakeAvailable(recomp_image_chdr)
  endif()
 endif()
+# libbzip2 for WIA/RVZ bzip2 groups (bzip2 licence, BSD-style): in-tree
+# upstream source archive, hash-checked, so configuration stays offline.
+set(RECOMP_IMAGE_BZIP2_SOURCE_DIR "" CACHE PATH "bzip2 1.0.8 source override")
+if(NOT TARGET recomp_image_bzip2)
+ if(RECOMP_IMAGE_BZIP2_SOURCE_DIR)
+  set(recomp_image_bzip2_dir "${RECOMP_IMAGE_BZIP2_SOURCE_DIR}")
+ else()
+  FetchContent_Declare(recomp_image_bzip2_src
+    URL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bzip2-1.0.8.tar.gz"
+    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  FetchContent_MakeAvailable(recomp_image_bzip2_src)
+  set(recomp_image_bzip2_dir "${recomp_image_bzip2_src_SOURCE_DIR}")
+ endif()
+ add_library(recomp_image_bzip2 STATIC
+   "${recomp_image_bzip2_dir}/blocksort.c" "${recomp_image_bzip2_dir}/huffman.c"
+   "${recomp_image_bzip2_dir}/crctable.c" "${recomp_image_bzip2_dir}/randtable.c"
+   "${recomp_image_bzip2_dir}/compress.c" "${recomp_image_bzip2_dir}/decompress.c"
+   "${recomp_image_bzip2_dir}/bzlib.c")
+ # bzlib.h declares ordinary (static-linkable) functions unless BZ_IMPORT is set.
+ target_include_directories(recomp_image_bzip2 PUBLIC "${recomp_image_bzip2_dir}")
+ if(MSVC)
+  target_compile_definitions(recomp_image_bzip2 PRIVATE _CRT_SECURE_NO_WARNINGS)
+ endif()
+ set_target_properties(recomp_image_bzip2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+# The Nintendo profile decodes with libchdr's bundled miniz, LZMA SDK and
+# Zstandard; their targets export no include directories of their own.
+foreach(dep miniz chdr-lzma zstd)
+ if(NOT TARGET ${dep})
+  message(FATAL_ERROR "recomp-image-core::nintendo needs libchdr's bundled ${dep} target")
+ endif()
+endforeach()
+get_target_property(recomp_image_miniz_dir miniz SOURCE_DIR)
+get_target_property(recomp_image_lzma_dir chdr-lzma SOURCE_DIR)
+get_target_property(recomp_image_zstd_dir zstd SOURCE_DIR)
+
 # MIT block-compressed ISO profile (CISO v1/v2, ZISO); no third-party decoder.
 add_library(recomp_image_compressed STATIC src/compressed_iso.cpp)
 add_library(recomp-image-core::compressed ALIAS recomp_image_compressed)
 target_include_directories(recomp_image_compressed PUBLIC include)
 target_compile_features(recomp_image_compressed PUBLIC cxx_std_17)
 
+# MIT GameCube disc profile: GCM, GameCube CISO, GCZ, WIA, RVZ, NKit restore.
+add_library(recomp_image_nintendo STATIC src/nintendo_disc.cpp src/nintendo_codecs.cpp)
+add_library(recomp-image-core::nintendo ALIAS recomp_image_nintendo)
+target_include_directories(recomp_image_nintendo PUBLIC include)
+target_include_directories(recomp_image_nintendo PRIVATE
+  "${recomp_image_miniz_dir}" "${recomp_image_lzma_dir}/include" "${recomp_image_zstd_dir}")
+target_compile_features(recomp_image_nintendo PUBLIC cxx_std_17)
+target_link_libraries(recomp_image_nintendo PUBLIC recomp_image_compressed
+  PRIVATE miniz chdr-lzma zstd recomp_image_bzip2)
+
 add_library(recomp_image_core STATIC src/image_reader.cpp src/cue_sheet.cpp src/image_api.cpp src/image_sha256.c)
 add_library(recomp-image-core::core ALIAS recomp_image_core)
 target_include_directories(recomp_image_core PUBLIC include PRIVATE src)
 target_compile_features(recomp_image_core PUBLIC cxx_std_17)
-target_link_libraries(recomp_image_core PRIVATE chdr-static PUBLIC recomp_image_compressed)
+target_link_libraries(recomp_image_core PRIVATE chdr-static PUBLIC recomp_image_compressed recomp_image_nintendo)
 
 # Rich native profiles share ownership without reducing their view contracts.
 add_library(recomp_image_chd STATIC src/chd_cd.cpp)
@@ -54,9 +101,11 @@ target_compile_features(recomp_image_xdvdfs INTERFACE cxx_std_17)
 if(MSVC)
   target_compile_options(recomp_image_core PRIVATE /W4)
   target_compile_options(recomp_image_compressed PRIVATE /W4)
+  target_compile_options(recomp_image_nintendo PRIVATE /W4)
 else()
   target_compile_options(recomp_image_core PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(recomp_image_compressed PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(recomp_image_nintendo PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 if(BUILD_TESTING)
   add_executable(image_byte_source_test tests/byte_source.cpp)
@@ -89,6 +138,21 @@ if(BUILD_TESTING)
   add_executable(image_xdvdfs_volume_test tests/xdvdfs_volume.cpp)
   target_link_libraries(image_xdvdfs_volume_test PRIVATE recomp_image_xdvdfs)
   add_test(NAME image_xdvdfs_volume COMMAND image_xdvdfs_volume_test)
+  add_executable(image_nintendo_disc_test tests/nintendo_disc.cpp)
+  target_link_libraries(image_nintendo_disc_test PRIVATE recomp_image_core recomp_image_bzip2)
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/nintendo_disc")
+  add_test(NAME image_nintendo_disc COMMAND image_nintendo_disc_test)
+  set_tests_properties(image_nintendo_disc PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/nintendo_disc")
+  add_executable(recomp_image_disc_hash tests/disc_hash.cpp)
+  target_link_libraries(recomp_image_disc_hash PRIVATE recomp_image_core)
+  if(Python3_Interpreter_FOUND)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/nintendo_disc_python")
+    add_test(NAME image_nintendo_disc_python
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/nintendo_disc_test.py"
+              "$<TARGET_FILE:recomp_image_disc_hash>")
+    set_tests_properties(image_nintendo_disc_python PROPERTIES
+      WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/nintendo_disc_python")
+  endif()
   add_executable(image_c_api_test tests/c_api.c)
   target_link_libraries(image_c_api_test PRIVATE recomp_image_core)
   add_test(NAME image_c_api COMMAND image_c_api_test)

@@ -244,13 +244,20 @@ void lz4_decode_block(const unsigned char *input, size_t input_size,
     }
 }
 
+bool is_gamecube_ciso_header(const unsigned char *header, size_t size) noexcept {
+    if (!header || size < 8 || std::memcmp(header, "CISO", 4)) return false;
+    const uint32_t field = le32(header + 4);
+    return field != 0 && field != kHeaderSize;
+}
+
 bool CompressedIso::probe(const std::filesystem::path &path) noexcept {
     try {
         ByteSource source(path);
         if (source.size() < 4) return false;
-        unsigned char magic[4];
-        source.read_into(0, magic, 4);
-        return !std::memcmp(magic, "CISO", 4) || !std::memcmp(magic, "ZISO", 4);
+        unsigned char magic[8] = {};
+        source.read_into(0, magic, std::min<uint64_t>(source.size(), 8));
+        if (!std::memcmp(magic, "ZISO", 4)) return true;
+        return !std::memcmp(magic, "CISO", 4) && !is_gamecube_ciso_header(magic, source.size() < 8 ? 4 : 8);
     } catch (...) {
         return false;
     }
@@ -355,6 +362,13 @@ std::vector<unsigned char> CompressedIso::read(uint64_t at, uint64_t bytes, uint
 }
 
 IsoImage::IsoImage(const std::filesystem::path &path) {
+    {
+        ByteSource source(path);
+        unsigned char magic[8] = {};
+        if (source.size() >= 8) source.read_into(0, magic, 8);
+        if (is_gamecube_ciso_header(magic, sizeof(magic)))
+            fail("GameCube CISO is not a PSP compressed ISO; open it as a Nintendo disc");
+    }
     if (CompressedIso::probe(path)) compressed_ = std::make_unique<CompressedIso>(path);
     else plain_ = std::make_unique<ByteSource>(path);
 }
