@@ -1,0 +1,22 @@
+{
+  "version": 5,
+  "configurePresets": [
+    {
+      "name": "tests-cxx20",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/tests-cxx20",
+      "cacheVariables": {
+        "BUILD_TESTING": "ON",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_STANDARD": "20",
+        "CMAKE_CXX_STANDARD_REQUIRED": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "tests-cxx20", "configurePreset": "tests-cxx20" }
+  ],
+  "testPresets": [
+    { "name": "tests-cxx20", "configurePreset": "tests-cxx20", "output": { "outputOnFailure": true } }
+  ]
+}

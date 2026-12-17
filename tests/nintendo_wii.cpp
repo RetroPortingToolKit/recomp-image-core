@@ -9,6 +9,7 @@
 // independently of the library's so the rebuild is checked against a second
 // implementation.
 #include "recomp_image/image.h"
+#include "../src/host_path.hpp"
 #include "recomp_image/image_reader.hpp"
 #include "recomp_image/nintendo_disc.hpp"
 #include "recomp_image/wiiu_disc.hpp"
@@ -1117,7 +1118,7 @@ static void api(const fs::path &root) {
     char error[256] = {};
     // Wii plain image: partition read reports the missing key, then works.
     {
-        recomp_image_handle *h = recomp_image_open_ex((root / "wii.iso").u8string().c_str(), error, sizeof(error));
+        recomp_image_handle *h = recomp_image_open_ex(recomp_image::utf8_bytes((root / "wii.iso").u8string()).c_str(), error, sizeof(error));
         CHECK(h != nullptr);
         if (h) {
             CHECK(std::string(recomp_image_platform(h)) == "wii");
@@ -1142,7 +1143,7 @@ static void api(const fs::path &root) {
     }
     // Wii RVZ: no key needed for the partition view.
     {
-        recomp_image_handle *h = recomp_image_open_ex((root / "zstd-128k-packed.rvz").u8string().c_str(), error, sizeof(error));
+        recomp_image_handle *h = recomp_image_open_ex(recomp_image::utf8_bytes((root / "zstd-128k-packed.rvz").u8string()).c_str(), error, sizeof(error));
         CHECK(h != nullptr);
         if (h) {
             CHECK(std::string(recomp_image_container(h)) == "rvz");
@@ -1159,12 +1160,12 @@ static void api(const fs::path &root) {
     {
         const WiiUSynth s = wiiu_synth();
         recomp_image::ImageReader reader;
-        CHECK(reader.Open((root / "disc.wux").u8string()));
+        CHECK(reader.Open(recomp_image::utf8_bytes((root / "disc.wux").u8string())));
         CHECK(std::string(reader.GetContainerName()) == "wux");
         CHECK(reader.GetByteSize() == WiiUDisc::kDiscSize);
         CHECK(reader.GetSectorCount() == WiiUDisc::kDiscSize / 2048);
         CHECK(reader.GetWiiUDisc() != nullptr);
-        recomp_image_handle *h = recomp_image_open_ex((root / "disc.wux").u8string().c_str(), error, sizeof(error));
+        recomp_image_handle *h = recomp_image_open_ex(recomp_image::utf8_bytes((root / "disc.wux").u8string()).c_str(), error, sizeof(error));
         CHECK(h != nullptr);
         if (h) {
             CHECK(std::string(recomp_image_platform(h)) == "wiiu");
