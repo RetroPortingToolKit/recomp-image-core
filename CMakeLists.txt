@@ -81,7 +81,14 @@ if(BUILD_TESTING)
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/compressed_iso_test.py")
     set_tests_properties(image_compressed_iso_python PROPERTIES
       ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python")
+    add_test(NAME image_stfs_python
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/stfs_test.py")
+    set_tests_properties(image_stfs_python PROPERTIES
+      ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python")
   endif()
+  add_executable(image_xdvdfs_volume_test tests/xdvdfs_volume.cpp)
+  target_link_libraries(image_xdvdfs_volume_test PRIVATE recomp_image_xdvdfs)
+  add_test(NAME image_xdvdfs_volume COMMAND image_xdvdfs_volume_test)
   add_executable(image_c_api_test tests/c_api.c)
   target_link_libraries(image_c_api_test PRIVATE recomp_image_core)
   add_test(NAME image_c_api COMMAND image_c_api_test)
