@@ -959,13 +959,13 @@ void NintendoDisc::read_into(uint64_t at, void *destination, uint64_t bytes) {
     if (verification_ == Verification::Failed) fail(failure_);
     auto *out = static_cast<unsigned char *>(destination);
     layer_->read_checked(at, out, bytes);
-    if (verification_ != Verification::Pending || !sequential_) return;
-    // One sequential pass over the whole disc verifies it as a side effect.
-    // Re-reads of bytes already covered are allowed; a forward jump ends the
-    // pass (verify_restore() still works).
+    if (verification_ != Verification::Pending) return;
+    // Reads that extend the contiguous span already read from offset 0 feed
+    // the CRC32; reaching the end of the disc verifies it. Re-reads and reads
+    // past the span (e.g. a volume-descriptor probe) are served normally and
+    // do not disturb the span.
     const uint64_t end = at + bytes;
-    if (end <= sequential_at_) return;
-    if (at > sequential_at_) { sequential_ = false; return; }
+    if (end <= sequential_at_ || at > sequential_at_) return;
     const uint64_t skip = sequential_at_ - at;
     sequential_crc_ = nintendo_crc32(sequential_crc_, out + skip, size_t(end - sequential_at_));
     sequential_at_ = end;

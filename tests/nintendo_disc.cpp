@@ -712,13 +712,21 @@ static void nkit(const fs::path &root) {
                 if (all[i] != s.original[i]) { std::printf("  first NKit difference at 0x%zx\n", i); break; }
         CHECK(std::string(disc.container_name()) == "nkit-iso");
     }
-    {   // A forward jump ends the sequential pass; verify_restore() still checks.
+    {   // Out-of-order reads neither count nor break the span from offset 0.
         NintendoDisc disc(root / "game.nkit.iso");
         disc.read(0x80000, 0x100);
         disc.read(0, 0x100);
         CHECK(!disc.restore_verified());
-        disc.verify_restore();
+        disc.read(0xC0000, disc.size() - 0xC0000);
+        CHECK(!disc.restore_verified());
+        disc.read(0x100, 0xC0000 - 0x100);
+        CHECK(!disc.restore_verified());   // span ends at 0xC0000
+        disc.read(0xBFF00, disc.size() - 0xBFF00);
         CHECK(disc.restore_verified());
+        NintendoDisc explicit_check(root / "game.nkit.iso");
+        explicit_check.read(0x80000, 0x100);
+        explicit_check.verify_restore();
+        CHECK(explicit_check.restore_verified());
     }
     // Verification stamps: a verified restore is recorded, the next open of
     // the unchanged file starts verified, and a changed file verifies again.
@@ -756,6 +764,13 @@ static void nkit(const fs::path &root) {
         stamped.SetVerificationCache(cache.string());
         CHECK(stamped.Open((root / "game.nkit.iso").string()));
         CHECK(stamped.GetNintendoDisc() && stamped.GetNintendoDisc()->nkit_verified_by_stamp());
+        // ImageReader probes sector 16 at Open; a later full read still verifies.
+        recomp_image::ImageReader fresh;
+        CHECK(fresh.Open((root / "game.nkit.iso").string()));
+        CHECK(fresh.GetNintendoDisc() && !fresh.GetNintendoDisc()->restore_verified());
+        Bytes whole(size_t(fresh.GetByteSize()));
+        CHECK(fresh.ReadBytes(0, whole.data(), whole.size()));
+        CHECK(whole == s.original && fresh.GetNintendoDisc()->restore_verified());
     }
     // NKit inside GCZ restores the same disc.
     write_file(root / "game.nkit.gcz", build_gcz(s.nkit, 0x8000, false));

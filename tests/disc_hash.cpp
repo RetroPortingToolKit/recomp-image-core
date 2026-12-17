@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Matthew Stanley
 // Hashes the complete logical image that recomp_image_open presents:
-//   recomp_image_disc_hash <image> [verification-cache-dir]
+//   recomp_image_disc_hash <image> [verification-cache-dir] [--verify]
+// --verify runs recomp_image_verify before hashing and reports verify_ms.
 // prints "container=<name> size=<bytes> crc32=<hex> sha1=<hex>". Used by the
 // Python fixture test and for real-image container comparisons.
 #include "recomp_image/image.h"
@@ -58,14 +59,34 @@ struct Sha1 {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 && argc != 3) {
-        std::fprintf(stderr, "usage: recomp_image_disc_hash <image> [verification-cache-dir]\n");
+    const char *path = nullptr, *cache = nullptr;
+    bool verify_first = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--verify")) verify_first = true;
+        else if (!path) path = argv[i];
+        else if (!cache) cache = argv[i];
+        else path = nullptr, i = argc;
+    }
+    if (!path) {
+        std::fprintf(stderr, "usage: recomp_image_disc_hash <image> [verification-cache-dir] [--verify]\n");
         return 2;
     }
     char error[256] = {};
     const auto started = std::chrono::steady_clock::now();
-    recomp_image_handle *image = recomp_image_open_cached(argv[1], argc == 3 ? argv[2] : nullptr, error, sizeof(error));
-    const auto opened = std::chrono::steady_clock::now();
+    recomp_image_handle *image = recomp_image_open_cached(path, cache, error, sizeof(error));
+    auto opened = std::chrono::steady_clock::now();
+    const double open_ms = std::chrono::duration<double, std::milli>(opened - started).count();
+    double verify_ms = 0;
+    if (image && verify_first) {
+        if (!recomp_image_verify(image, error, sizeof(error))) {
+            std::printf("error=%s\n", error);
+            recomp_image_close(image);
+            return 1;
+        }
+        const auto verified = std::chrono::steady_clock::now();
+        verify_ms = std::chrono::duration<double, std::milli>(verified - opened).count();
+        opened = verified;
+    }
     if (!image) {
         std::printf("error=%s\n", error);
         return 1;
@@ -87,10 +108,9 @@ int main(int argc, char **argv) {
     }
     char digest[41];
     sha.finish(digest);
-    const double open_ms = std::chrono::duration<double, std::milli>(opened - started).count();
     const double hash_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opened).count();
-    std::printf("container=%s size=%" PRIu64 " crc32=%08x sha1=%s open_ms=%.0f hash_ms=%.0f verified=%d\n",
-                recomp_image_container(image), size, unsigned(crc), digest, open_ms, hash_ms,
+    std::printf("container=%s size=%" PRIu64 " crc32=%08x sha1=%s open_ms=%.0f verify_ms=%.0f hash_ms=%.0f verified=%d\n",
+                recomp_image_container(image), size, unsigned(crc), digest, open_ms, verify_ms, hash_ms,
                 recomp_image_restore_verified(image));
     recomp_image_close(image);
     return 0;

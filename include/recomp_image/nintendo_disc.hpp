@@ -45,9 +45,10 @@ private:
 // NKit verification contract. Opening parses only the NKit header and layout,
 // so header reads are immediate. The restored image is checked against the
 // CRC32 NKit recorded from the original disc either (a) by verify_restore(),
-// which streams the whole disc, or (b) automatically when the caller reads the
-// whole disc in one sequential pass (re-reads allowed, no forward jumps): the
-// read that completes the pass throws if the CRC32 differs. After a mismatch
+// which streams the whole disc, or (b) automatically once the caller's reads
+// have covered the disc contiguously from offset 0 to the end (re-reads and
+// out-of-order reads are allowed; only reads that extend the covered span
+// count): the read that completes the span throws if the CRC32 differs. After a mismatch
 // every read throws. With Options::verification_cache set, a successful check
 // is recorded there, keyed by absolute path, file size, modification time and
 // recorded CRC32; a later open of the unchanged file starts verified, and any
@@ -115,7 +116,6 @@ private:
     enum class Verification { NotNeeded, Pending, Verified, Failed };
     void finish_verification(uint32_t value);
     Verification verification_ = Verification::NotNeeded;
-    bool sequential_ = true;
     uint64_t sequential_at_ = 0;
     uint32_t sequential_crc_ = 0;
     std::string failure_, stamp_key_;
