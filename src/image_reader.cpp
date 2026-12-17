@@ -3,6 +3,7 @@
 #include "image_sha256.h"
 #include "recomp_image/cue_sheet.hpp"
 #include "recomp_image/compressed_iso.hpp"
+#include "recomp_image/nintendo_disc.hpp"
 #include <libchdr/cdrom.h>
 #include <libchdr/chd.h>
 #include <filesystem>
@@ -201,18 +202,49 @@ ImageReader::~ImageReader() {
 bool ImageReader::Open(const std::string& filename) {
     // Close any previously opened image (also resets tracks/segments)
     Close();
+    open_error_.clear();
 
     // Check if file exists
     std::error_code existence_error;
     if (!std::filesystem::exists(filename, existence_error)) {
+        open_error_ = "Image file does not exist or cannot be accessed";
         return false;
+    }
+
+    if (NintendoDisc::probe(std::filesystem::u8path(filename))) {
+        // GameCube disc (any container, NKit restored): one cooked data track.
+        try {
+            nintendo_ = std::make_unique<NintendoDisc>(std::filesystem::u8path(filename));
+        } catch (const std::exception& error) {
+            open_error_ = error.what();
+            return false;
+        }
+        const uint64_t sectors = nintendo_->size() / SECTOR_SIZE;
+        if (sectors == 0 || sectors > std::numeric_limits<uint32_t>::max()) {
+            Close();
+            open_error_ = "Disc image size is not addressable";
+            return false;
+        }
+        disc_sector_count_ = static_cast<uint32_t>(sectors);
+        CDTrack t;
+        t.number = 1; t.is_audio = false; t.start_lba = 0; t.pregap_lba = 0;
+        tracks_.push_back(t);
+        bin_path_ = filename;
+        is_open_ = true;
+        if (!ParseVolumeDescriptor()) {
+            volume_id_.clear();
+            root_dir_.lba = 0;
+            root_dir_.size = 0;
+        }
+        return true;
     }
 
     if (CompressedIso::probe(std::filesystem::u8path(filename))) {
         // Cooked 2048-byte sectors decompressed on demand; one data track.
         try {
             cso_ = std::make_unique<CompressedIso>(std::filesystem::u8path(filename));
-        } catch (const std::exception&) {
+        } catch (const std::exception& error) {
+            open_error_ = error.what();
             return false;
         }
         const uint64_t sectors = cso_->size() / SECTOR_SIZE;
@@ -546,6 +578,7 @@ bool ImageReader::FirstFileIsRaw(const std::string& path, bool* raw) {
 void ImageReader::Close() {
     chd_.reset();
     cso_.reset();
+    nintendo_.reset();
     for (BinSegment& seg : segments_) {
         if (seg.file.is_open()) {
             seg.file.close();
@@ -678,6 +711,16 @@ bool ImageReader::ReadSector(uint32_t lba, uint8_t* buffer) {
         return true;
     }
 
+    if (nintendo_) {
+        if (lba >= disc_sector_count_) return false;
+        try {
+            nintendo_->read_into(uint64_t(lba) * SECTOR_SIZE, buffer, SECTOR_SIZE);
+        } catch (const std::exception&) {
+            return false;
+        }
+        return true;
+    }
+
     const BinSpan* span = SpanForLBA(lba);
     if (!span) {
         return false;
@@ -737,7 +780,7 @@ bool ImageReader::ReadRawSector(uint32_t lba, uint8_t* buffer) {
     }
 
     if (chd_) return read_chd_raw(*chd_, lba, buffer, nullptr);
-    if (cso_) return false;  // Cooked-only container.
+    if (cso_ || nintendo_) return false;  // Cooked-only containers.
 
     const BinSpan* span = SpanForLBA(lba);
     if (!span) {
@@ -768,6 +811,45 @@ bool ImageReader::ReadRawSector(uint32_t lba, uint8_t* buffer) {
     bool success = (bytes_read == RAW_SECTOR_SIZE);
     seg->file.clear();
     return success;
+}
+
+uint64_t ImageReader::GetByteSize() {
+    if (!is_open_) return 0;
+    if (nintendo_) return nintendo_->size();
+    if (cso_) return cso_->size();
+    return uint64_t(GetSectorCount()) * SECTOR_SIZE;
+}
+
+bool ImageReader::ReadBytes(uint64_t offset, uint8_t* buffer, size_t count) {
+    if (!is_open_ || (!buffer && count)) return false;
+    const uint64_t size = GetByteSize();
+    if (offset > size || count > size - offset) return false;
+    try {
+        if (nintendo_) { nintendo_->read_into(offset, buffer, count); return true; }
+        if (cso_) { cso_->read_into(offset, buffer, count); return true; }
+    } catch (const std::exception&) {
+        return false;
+    }
+    uint8_t sector[SECTOR_SIZE];
+    while (count) {
+        const uint32_t lba = static_cast<uint32_t>(offset / SECTOR_SIZE);
+        const size_t within = static_cast<size_t>(offset % SECTOR_SIZE);
+        const size_t take = std::min(count, SECTOR_SIZE - within);
+        if (!ReadSector(lba, sector)) return false;
+        std::memcpy(buffer, sector + within, take);
+        buffer += take; offset += take; count -= take;
+    }
+    return true;
+}
+
+const char* ImageReader::GetContainerName() const {
+    if (!is_open_) return "";
+    if (nintendo_) return nintendo_->container_name();
+    if (cso_) return cso_->format() == CompressedIso::Format::Ziso ? "ziso" : "ciso";
+    if (chd_) return "chd";
+    for (const BinSegment& seg : segments_)
+        if (seg.raw) return "bin";
+    return "iso";
 }
 
 bool ImageReader::IsOpen() const {

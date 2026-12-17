@@ -22,6 +22,17 @@ int recomp_image_track(const recomp_image_handle* image, int number,
                        uint32_t* start, uint32_t* pregap, int* audio);
 int recomp_image_read(recomp_image_handle* image, uint32_t lba,
                       recomp_image_view view, uint8_t* bytes, size_t capacity);
+/* As recomp_image_open; on failure also writes a NUL-terminated reason
+ * (truncated to capacity) when error is non-null and capacity is non-zero. */
+recomp_image_handle* recomp_image_open_ex(const char* path, char* error, size_t capacity);
+/* Byte-addressed reads over the cooked 2048-byte user-data view. GameCube
+ * discs and CISO/ZISO images report their exact logical size. */
+uint64_t recomp_image_byte_size(const recomp_image_handle* image);
+int recomp_image_read_bytes(recomp_image_handle* image, uint64_t offset,
+                            uint8_t* bytes, size_t count);
+/* Static container name (bin, iso, chd, ciso, ziso, gcm, gamecube-ciso, gcz,
+ * wia, rvz, nkit-iso, nkit-gcz, nkit-wia, nkit-rvz); "" for a null handle. */
+const char* recomp_image_container(const recomp_image_handle* image);
 /* Explicit full-image computation; see README for canonical identity-v1.
  * Success writes 32 bytes. Failure leaves output unchanged. */
 int recomp_image_identity(recomp_image_handle* image, uint8_t out[32]);
