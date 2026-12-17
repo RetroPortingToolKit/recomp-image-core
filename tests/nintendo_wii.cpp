@@ -203,7 +203,7 @@ static void encrypt_partition(const WiiSynth &s, Bytes &image) {
     }
 }
 
-static WiiSynth wii_synth() {
+static WiiSynth wii_synth(bool exceptions = false) {
     WiiSynth s;
     synthetic_key(s.common, 7);
     synthetic_key(s.title_key, 9);
@@ -241,7 +241,7 @@ static WiiSynth wii_synth() {
     std::copy(junk.begin(), junk.end(), s.user.begin() + std::ptrdiff_t(kJunkFrom * kData));
     // Two hash errors the original disc "shipped" with: inside H0 of cluster
     // 5, and in the H2 padding of cluster 66 (the partial second group).
-    s.corruption = {{5, 3 * 20 + 7, 0xEE}, {66, 0x3F0, 0xAB}};
+    if (exceptions) s.corruption = {{5, 3 * 20 + 7, 0xEE}, {66, 0x3F0, 0xAB}};
     encrypt_partition(s, d);
     const Bytes tail = pattern(kWiiSize - (kDataStart + kClusters * kCluster), 6);
     std::copy(tail.begin(), tail.end(), d.begin() + std::ptrdiff_t(kDataStart + kClusters * kCluster));
@@ -621,7 +621,7 @@ static void check_partition_view(NintendoDisc &disc, const WiiSynth &s) {
 }
 
 static void wii(const fs::path &root) {
-    const WiiSynth s = wii_synth();
+    WiiSynth s = wii_synth();
     NintendoKeys keys;
     keys.wii_common[0].set(s.common);
 
@@ -723,6 +723,29 @@ static void wii(const fs::path &root) {
         CHECK(contains(error_of([&] { NintendoDisc d(root / "bad.wbfs"); }), "WBFS block data is truncated"));
     }
 
+    // Damage beyond the first group must fail even on a one-byte read
+    // outside the altered block, including a retry on the buffered group.
+    constexpr uint64_t deep = 67;
+    for (const auto &damage : std::vector<std::pair<size_t, std::string>>{
+             {0x7F00, "H0"}, {0x280 + (deep % 8) * 20, "H1"}, {0x340, "H2"}}) {
+        Bytes bad = s.image;
+        bad[kDataStart + deep * kCluster + damage.first] ^= 1;
+        write_file(root / "damaged.iso", bad);
+        NintendoDisc disc(root / "damaged.iso");
+        disc.supply_keys(keys);
+        unsigned char byte = 0;
+        disc.read_wii_partition(0, (deep - 1) * kData, &byte, 1);
+        CHECK(byte == s.user[(deep - 1) * kData]);
+        for (int retry = 0; retry < 2; ++retry) {
+            byte = 0xBA;
+            const auto error = error_of([&] { disc.read_wii_partition(0, deep * kData, &byte, 1); });
+            CHECK(error.find(damage.second + " hash mismatch at LBA " +
+                             std::to_string(kDataStart / kCluster + deep)) != std::string::npos);
+            CHECK(byte == 0xBA);
+        }
+    }
+
+    s = wii_synth(true); // Only WIA/RVZ carry explicit hash exceptions.
     // WIA/RVZ: the original encrypted image is rebuilt from the file alone.
     struct Case { const char *name; WiiWiaOptions o; };
     std::vector<Case> cases;
@@ -1151,7 +1174,7 @@ static void api(const fs::path &root) {
             CHECK(std::equal(out.begin(), out.end(), w.user.begin() + 0x100));
             Bytes all(kWiiSize);
             CHECK(recomp_image_read_bytes(h, 0, all.data(), all.size()));
-            CHECK(all == w.image);
+            CHECK(all == wii_synth(true).image);
             recomp_image_close(h);
         }
     }

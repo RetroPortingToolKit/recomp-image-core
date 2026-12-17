@@ -1317,6 +1317,7 @@ struct NintendoDisc::WiiState {
     size_t cached_index = SIZE_MAX;
     uint64_t cached_group = UINT64_MAX;
     std::vector<unsigned char> encrypted, plain;
+    uint64_t verified = 0; // One bit per cluster of the buffered group.
 };
 
 void NintendoDisc::open_wii() {
@@ -1443,7 +1444,7 @@ void NintendoDisc::read_wii_partition(size_t index, uint64_t at, void *destinati
         wipe(data.data(), data.size());
         if (!match)
             fail("Wii partition " + std::to_string(index) + " does not decrypt with the supplied Wii common key " +
-                 std::to_string(p.common_key_index) + " (H0 hash mismatch)");
+                 std::to_string(p.common_key_index) + " (H0 hash mismatch) at LBA " + std::to_string(p.data_offset / kWiiCluster));
         e.checked = true;
     }
     while (bytes) {
@@ -1452,23 +1453,49 @@ void NintendoDisc::read_wii_partition(size_t index, uint64_t at, void *destinati
         if (wii_->cached_index != index || wii_->cached_group != group) {
             const uint64_t first = group * kWiiHashGroup;
             const uint64_t count = std::min(kWiiHashGroup, clusters - first);
+            // Invalidate before any throwing operation can overwrite the buffer.
+            wii_->cached_index = SIZE_MAX;
+            wii_->verified = 0;
             wii_->encrypted.resize(size_t(count * kWiiCluster));
             wii_->plain.resize(size_t(count * kWiiClusterData));
-            const uint64_t disc_at = p.data_offset + first * kWiiCluster;
-            layer_->read_checked(disc_at, wii_->encrypted.data(), wii_->encrypted.size());
-            for (uint64_t k = 0; k < count; ++k) {
-                unsigned char *plain = wii_->plain.data() + k * kWiiClusterData;
-                if (layer_->present(disc_at + k * kWiiCluster, kWiiCluster))
-                    wii_decrypt_cluster(*e.aes, wii_->encrypted.data() + k * kWiiCluster, plain);
-                else
-                    std::memset(plain, 0, size_t(kWiiClusterData));
-            }
+            layer_->read_checked(p.data_offset + first * kWiiCluster, wii_->encrypted.data(), wii_->encrypted.size());
             wii_->cached_index = index;
             wii_->cached_group = group;
         }
-        const uint64_t offset = at - group * kWiiHashGroup * kWiiClusterData;
-        const uint64_t take = std::min<uint64_t>(bytes, wii_->plain.size() - offset);
-        std::memcpy(out, wii_->plain.data() + offset, size_t(take));
+        // Read ahead by group, but only authenticate requested clusters. An
+        // error elsewhere in this group must not poison a good random read.
+        const uint64_t slot = c % kWiiHashGroup;
+        const uint64_t bit = uint64_t{1} << slot;
+        unsigned char *plain = wii_->plain.data() + slot * kWiiClusterData;
+        if (!(wii_->verified & bit)) {
+            const uint64_t disc_at = p.data_offset + c * kWiiCluster;
+            if (!layer_->present(disc_at, kWiiCluster)) {
+                // A scrubbed hole has neither encrypted data nor a hash block.
+                std::memset(plain, 0, size_t(kWiiClusterData));
+            } else {
+                const auto *cluster = wii_->encrypted.data() + slot * kWiiCluster;
+                wii_decrypt_cluster(*e.aes, cluster, plain);
+                unsigned char hashes[kWiiHashBytes];
+                const unsigned char zero_iv[16] = {};
+                e.aes->cbc_decrypt(zero_iv, cluster, hashes, sizeof(hashes));
+                const auto check = [&](const char *level, const unsigned char *data, size_t length,
+                                       const unsigned char *expected) {
+                    unsigned char digest[20];
+                    nintendo_sha1(data, length, digest);
+                    if (std::memcmp(digest, expected, sizeof(digest)))
+                        fail("Wii partition " + std::to_string(index) + " " + level +
+                             " hash mismatch at LBA " + std::to_string(disc_at / kWiiCluster));
+                };
+                for (size_t i = 0; i < 31; ++i)
+                    check("H0", plain + i * 0x400, 0x400, hashes + i * 20);
+                check("H1", hashes, 0x26C, hashes + 0x280 + (slot % 8) * 20);
+                check("H2", hashes + 0x280, 0xA0, hashes + 0x340 + (slot / 8) * 20);
+            }
+            wii_->verified |= bit;
+        }
+        const uint64_t offset = at % kWiiClusterData;
+        const uint64_t take = std::min(bytes, kWiiClusterData - offset);
+        std::memcpy(out, plain + offset, size_t(take));
         out += take; at += take; bytes -= take;
     }
 }
