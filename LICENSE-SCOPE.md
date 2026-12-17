@@ -4,7 +4,7 @@ The repository's current aggregate license classification is `PolyForm-Noncommer
 
 The PSX image reader and CUE parser include contributions by Alexandros Mandravillis, Alex Vanderveen and Pegasus. Their PolyForm Noncommercial terms remain applicable. The pinned libchdr source archive and its dependencies retain their own permissive licenses in LICENSES/libchdr-NOTICES.txt and in the archive. The SHA-256 public-domain notice remains applicable.
 
-The separately authored `chd_cd`, `opera_volume`, `cached_cue`, `byte_source` and `xdvdfs` C++/Python profiles and their new fixtures are MIT under the owner grant below. Their provenance is recorded in PROVENANCE.md. They do not link or copy GPL system/rendering backends. The original PSX target and third-party notices keep their existing terms.
+The separately authored `chd_cd`, `opera_volume`, `cached_cue`, `byte_source`, `xdvdfs` and `compressed_iso` C++/Python profiles and their new fixtures are MIT under the owner grant below. Their provenance is recorded in PROVENANCE.md. They do not link or copy GPL system/rendering backends. The original PSX target and third-party notices keep their existing terms.
 
 Matthew Stanley (also credited as Matthew Stan or Matt Stanley) additionally
 offers all contributions for which he holds copyright in this repository under

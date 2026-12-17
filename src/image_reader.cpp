@@ -2,6 +2,7 @@
 #include "recomp_image/image_reader.hpp"
 #include "image_sha256.h"
 #include "recomp_image/cue_sheet.hpp"
+#include "recomp_image/compressed_iso.hpp"
 #include <libchdr/cdrom.h>
 #include <libchdr/chd.h>
 #include <filesystem>
@@ -205,6 +206,32 @@ bool ImageReader::Open(const std::string& filename) {
     std::error_code existence_error;
     if (!std::filesystem::exists(filename, existence_error)) {
         return false;
+    }
+
+    if (CompressedIso::probe(std::filesystem::u8path(filename))) {
+        // Cooked 2048-byte sectors decompressed on demand; one data track.
+        try {
+            cso_ = std::make_unique<CompressedIso>(std::filesystem::u8path(filename));
+        } catch (const std::exception&) {
+            return false;
+        }
+        const uint64_t sectors = cso_->size() / SECTOR_SIZE;
+        if (sectors == 0 || sectors > std::numeric_limits<uint32_t>::max()) {
+            Close();
+            return false;
+        }
+        disc_sector_count_ = static_cast<uint32_t>(sectors);
+        CDTrack t;
+        t.number = 1; t.is_audio = false; t.start_lba = 0; t.pregap_lba = 0;
+        tracks_.push_back(t);
+        bin_path_ = filename;
+        is_open_ = true;
+        if (!ParseVolumeDescriptor()) {
+            volume_id_.clear();
+            root_dir_.lba = 0;
+            root_dir_.size = 0;
+        }
+        return true;
     }
 
     if (recomp_image::path_has_extension_ci(
@@ -518,6 +545,7 @@ bool ImageReader::FirstFileIsRaw(const std::string& path, bool* raw) {
 
 void ImageReader::Close() {
     chd_.reset();
+    cso_.reset();
     for (BinSegment& seg : segments_) {
         if (seg.file.is_open()) {
             seg.file.close();
@@ -640,6 +668,16 @@ bool ImageReader::ReadSector(uint32_t lba, uint8_t* buffer) {
         return true;
     }
 
+    if (cso_) {
+        if (lba >= disc_sector_count_) return false;
+        try {
+            cso_->read_into(uint64_t(lba) * SECTOR_SIZE, buffer, SECTOR_SIZE);
+        } catch (const std::exception&) {
+            return false;
+        }
+        return true;
+    }
+
     const BinSpan* span = SpanForLBA(lba);
     if (!span) {
         return false;
@@ -699,6 +737,7 @@ bool ImageReader::ReadRawSector(uint32_t lba, uint8_t* buffer) {
     }
 
     if (chd_) return read_chd_raw(*chd_, lba, buffer, nullptr);
+    if (cso_) return false;  // Cooked-only container.
 
     const BinSpan* span = SpanForLBA(lba);
     if (!span) {

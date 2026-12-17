@@ -25,6 +25,7 @@
 namespace recomp_image {
 
 struct CHDState;
+class CompressedIso;
 
 /**
  * Information about a file entry in the ISO filesystem
@@ -105,7 +106,8 @@ public:
 
     /**
      * Open an ISO/BIN file for reading
-     * @param filename Path to .iso, .bin, .img, .car, .cue, or .chd file
+     * @param filename Path to .iso, .bin, .img, .car, .cue, or .chd file, or a
+     *        CISO/ZISO compressed ISO (selected by its magic, any extension)
      * @return true if opened successfully, false otherwise
      */
     bool Open(const std::string& filename);
@@ -270,6 +272,7 @@ private:
     std::vector<BinSpan> spans_;        // disc layout over segments_ + cue gaps
     uint32_t disc_sector_count_ = 0;    // BIN/CUE: end of the last span
     std::unique_ptr<CHDState> chd_; // present only for a directly mounted CHD
+    std::unique_ptr<CompressedIso> cso_; // present only for a CISO/ZISO image
     std::unordered_map<uint32_t, std::array<uint8_t, 12>> subq_replacements_;
 };
 
