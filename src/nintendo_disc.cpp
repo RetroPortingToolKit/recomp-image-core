@@ -2,13 +2,16 @@
 // Copyright (c) 2026 Matthew Stanley
 // Independently written from public format descriptions: the WIA/RVZ format
 // description in Dolphin's docs/WiaAndRvz.md (CC0), the GameCube disc header
-// and FST layout, the GCZ and GameCube CISO container layouts, and the legacy
-// NKit v1 GameCube layout as documented by its reader's behaviour (see
-// PROVENANCE.md). Every restored NKit image is checked against the CRC32 that
-// NKit recorded from the original disc. No decoder source is copied.
+// and FST layout, the Wii disc layout (partition table, tickets, cluster hash
+// tree and encryption, as described on WiiBrew), the GCZ, CISO and WBFS
+// container layouts, and the legacy NKit v1 GameCube layout as documented by
+// its reader's behaviour (see PROVENANCE.md). Every restored NKit image is
+// checked against the CRC32 that NKit recorded from the original disc. No
+// decoder source is copied.
 #include "recomp_image/nintendo_disc.hpp"
 #include "recomp_image/byte_source.hpp"
 #include "recomp_image/compressed_iso.hpp"
+#include "nintendo_internal.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -19,23 +22,8 @@
 #include <system_error>
 
 namespace recomp_image {
+using namespace nintendo_detail;
 namespace {
-
-[[noreturn]] void fail(const std::string &what) { throw std::runtime_error(what); }
-
-uint32_t be32(const unsigned char *p) {
-    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
-}
-uint64_t be64(const unsigned char *p) { return uint64_t(be32(p)) << 32 | be32(p + 4); }
-uint32_t le32(const unsigned char *p) {
-    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
-}
-uint64_t le64(const unsigned char *p) { return uint64_t(le32(p)) | uint64_t(le32(p + 4)) << 32; }
-void put_be32(unsigned char *p, uint32_t v) {
-    p[0] = static_cast<unsigned char>(v >> 24); p[1] = static_cast<unsigned char>(v >> 16);
-    p[2] = static_cast<unsigned char>(v >> 8); p[3] = static_cast<unsigned char>(v);
-}
-uint64_t align4(uint64_t v) { return (v + 3) & ~uint64_t(3); }
 
 constexpr uint32_t kGameCubeMagic = 0xC2339F3Du;   // at 0x1C
 constexpr uint32_t kWiiMagic = 0x5D1C9EA3u;        // at 0x18
@@ -47,8 +35,66 @@ constexpr uint64_t kMaxDiscSize = 16ull * 1024 * 1024 * 1024;
 bool gamecube_header(const unsigned char *h) { return be32(h + 0x1C) == kGameCubeMagic; }
 bool wii_header(const unsigned char *h) { return be32(h + 0x18) == kWiiMagic; }
 
-[[noreturn]] void wii_unsupported() {
-    fail("Wii disc images are not supported by this reader yet");
+constexpr uint64_t kWiiCluster = 0x8000;        // encrypted cluster on disc
+constexpr uint64_t kWiiClusterData = 0x7C00;    // user data per cluster
+constexpr uint64_t kWiiHashBytes = 0x400;       // hash block per cluster
+constexpr uint64_t kWiiHashGroup = 64;          // clusters covered by one H2 table
+constexpr uint64_t kWiiPartitionTable = 0x40000;
+
+// One difference between a recomputed hash block and the original disc.
+struct HashException {
+    uint64_t cluster;      // cluster index relative to the partition data start
+    uint32_t offset;       // byte offset inside that cluster's 0x400-byte hash block
+    unsigned char hash[20];
+};
+
+// Wii partition hash tree for one 64-cluster group (see wiibrew "Wii disc"):
+// H0 = SHA-1 of each 0x400 bytes of a cluster's data (31 per cluster, padded
+// to 0x280); H1 = SHA-1 of each H0 table (0x26C bytes) in an 8-cluster
+// subgroup (padded to 0x340); H2 = SHA-1 of each subgroup's H1 table (0xA0
+// bytes, padded to 0x400). `data` holds 64 clusters of user data; clusters
+// past `count` are zero for hashing and are not emitted. Exceptions replace
+// hash bytes before encryption. The hash block is AES-CBC encrypted with a
+// zero IV; the data uses bytes 0x3D0-0x3DF of the encrypted hash block.
+void wii_hash_and_encrypt(const NintendoAes128 &aes, const unsigned char *data, uint64_t count,
+                          const std::vector<HashException> &exceptions, uint64_t first_cluster,
+                          unsigned char *out) {
+    std::vector<unsigned char> blocks(size_t(kWiiHashGroup * kWiiHashBytes), 0);
+    for (uint64_t c = 0; c < kWiiHashGroup; ++c) {
+        unsigned char *hb = blocks.data() + c * kWiiHashBytes;
+        for (uint64_t b = 0; b < 31; ++b)
+            nintendo_sha1(data + c * kWiiClusterData + b * 0x400, 0x400, hb + b * 20);
+    }
+    unsigned char h1[kWiiHashGroup][20];
+    for (uint64_t c = 0; c < kWiiHashGroup; ++c)
+        nintendo_sha1(blocks.data() + c * kWiiHashBytes, 0x26C, h1[c]);
+    unsigned char h2[8][20];
+    for (uint64_t s = 0; s < 8; ++s) {
+        unsigned char table[0xA0];
+        for (uint64_t k = 0; k < 8; ++k) std::memcpy(table + k * 20, h1[s * 8 + k], 20);
+        nintendo_sha1(table, sizeof(table), h2[s]);
+    }
+    for (uint64_t c = 0; c < count; ++c) {
+        unsigned char *hb = blocks.data() + c * kWiiHashBytes;
+        const uint64_t s = c / 8;
+        for (uint64_t k = 0; k < 8; ++k) std::memcpy(hb + 0x280 + k * 20, h1[s * 8 + k], 20);
+        for (uint64_t k = 0; k < 8; ++k) std::memcpy(hb + 0x340 + k * 20, h2[k], 20);
+    }
+    for (const HashException &e : exceptions) {
+        if (e.cluster < first_cluster || e.cluster - first_cluster >= count) continue;
+        std::memcpy(blocks.data() + (e.cluster - first_cluster) * kWiiHashBytes + e.offset, e.hash, 20);
+    }
+    static const unsigned char zero_iv[16] = {};
+    for (uint64_t c = 0; c < count; ++c) {
+        unsigned char *cluster = out + c * kWiiCluster;
+        aes.cbc_encrypt(zero_iv, blocks.data() + c * kWiiHashBytes, cluster, size_t(kWiiHashBytes));
+        aes.cbc_encrypt(cluster + 0x3D0, data + c * kWiiClusterData, cluster + kWiiHashBytes, size_t(kWiiClusterData));
+    }
+}
+
+// Decrypts one encrypted cluster's user data (0x7C00 bytes).
+void wii_decrypt_cluster(const NintendoAes128 &aes, const unsigned char *cluster, unsigned char *out) {
+    aes.cbc_decrypt(cluster + 0x3D0, cluster + kWiiHashBytes, out, size_t(kWiiClusterData));
 }
 
 uint32_t adler32(const unsigned char *data, size_t size) {
@@ -160,6 +206,17 @@ struct NintendoDisc::Layer {
     virtual void read(uint64_t at, unsigned char *out, uint64_t bytes) = 0;
     virtual unsigned compression() const { return 0; }
     virtual uint32_t block_size() const { return 0; }
+    // Sparse containers: bytes of the logical image the container omits
+    // (they read as zero), and whether a range is fully stored.
+    virtual uint64_t absent_bytes() const { return 0; }
+    virtual bool present(uint64_t, uint64_t) const { return true; }
+    // WIA/RVZ keep Wii partition data decrypted with the title key: for the
+    // partition whose encrypted data starts at `data_start`, report the key
+    // and serve decrypted user bytes (0x7C00 per cluster) directly.
+    virtual bool wii_partition_key(uint64_t, unsigned char[16]) const { return false; }
+    virtual void wii_decrypted(uint64_t, uint64_t, unsigned char *, uint64_t) {
+        fail("Container does not store decrypted Wii partition data");
+    }
     void read_checked(uint64_t at, unsigned char *out, uint64_t bytes) {
         if (at > size() || bytes > size() - at || (bytes && !out))
             fail("Image extent is truncated or invalid");
@@ -200,13 +257,28 @@ struct GameCubeCisoLayer final : Layer {
         if (source.size() - kCisoHeader < std::min<uint64_t>(block, sizeof(disc)))
             fail("GameCube CISO disc header is truncated");
         source.read_into(kCisoHeader, disc, std::min<uint64_t>(block, sizeof(disc)));
-        if (gamecube_header(disc)) logical = NintendoDisc::kGameCubeDiscSize;
-        else if (wii_header(disc)) wii_unsupported();
-        else fail("GameCube CISO does not hold a GameCube disc");
+        uint64_t last = 0;
+        for (size_t i = 0; i < rank.size(); ++i)
+            if (rank[i] != UINT32_MAX) last = i;
+        if (gamecube_header(disc)) {
+            logical = NintendoDisc::kGameCubeDiscSize;
+        } else if (wii_header(disc)) {
+            // The map records which blocks exist, not the disc size: a Wii
+            // disc is single layer unless a stored block lies past it.
+            wii = true;
+            const uint64_t end = (last + 1) * block;
+            logical = end <= NintendoDisc::kWiiSingleLayerSize ? NintendoDisc::kWiiSingleLayerSize
+                                                                : NintendoDisc::kWiiDualLayerSize;
+        } else {
+            fail("CISO image does not hold a GameCube or Wii disc");
+        }
         const uint64_t blocks = (logical + block - 1) / block;
         if (blocks > rank.size()) fail("GameCube CISO block map cannot cover the disc");
         for (size_t i = 0; i < rank.size(); ++i) {
-            if (rank[i] == UINT32_MAX) continue;
+            if (rank[i] == UINT32_MAX) {
+                if (i < blocks) absent += std::min<uint64_t>(block, logical - uint64_t(i) * block);
+                continue;
+            }
             if (i >= blocks) fail("GameCube CISO stores a block past the end of the disc");
             // A writer may store the final block only up to the disc end.
             const uint64_t need = std::min<uint64_t>(block, logical - uint64_t(i) * block);
@@ -217,6 +289,13 @@ struct GameCubeCisoLayer final : Layer {
     uint64_t size() const override { return logical; }
     uint64_t source_size() const override { return source.size(); }
     uint32_t block_size() const override { return block; }
+    uint64_t absent_bytes() const override { return absent; }
+    bool present(uint64_t at, uint64_t bytes) const override {
+        if (!bytes) return true;
+        for (uint64_t n = at / block; n <= (at + bytes - 1) / block; ++n)
+            if (rank[size_t(n)] == UINT32_MAX) return false;
+        return true;
+    }
     void read(uint64_t at, unsigned char *out, uint64_t bytes) override {
         while (bytes) {
             const uint64_t number = at / block, offset = at % block;
@@ -228,7 +307,8 @@ struct GameCubeCisoLayer final : Layer {
     }
     ByteSource source;
     uint32_t block = 0;
-    uint64_t logical = 0;
+    uint64_t logical = 0, absent = 0;
+    bool wii = false;
     std::vector<uint32_t> rank;
 };
 
@@ -312,11 +392,114 @@ struct GczLayer final : Layer {
     uint64_t cached = UINT64_MAX;
 };
 
+// Continuation files of a split WBFS image: name.wbf1, name.wbf2, ...
+std::vector<std::filesystem::path> wbfs_parts(const std::filesystem::path &path) {
+    std::vector<std::filesystem::path> parts{path};
+    for (int i = 1; i < 100; ++i) {
+        std::filesystem::path next = path;
+        next.replace_extension(".wbf" + std::to_string(i));
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(next, error)) break;
+        parts.push_back(next);
+    }
+    return parts;
+}
+
+// WBFS (libwbfs layout): "WBFS", u32 hd sector count, u8 log2 hd sector
+// size, u8 log2 WBFS sector size, disc table from byte 12. Disc slot i's info
+// starts at hd_sector_size * 1 + i * info_size: a 0x100-byte disc header
+// copy, then one u16 per WBFS sector of the disc (0 = not stored). The disc
+// table covers 2 * 143432 Wii sectors (two layers). Blocks a writer dropped
+// (WBFS tools drop unused ones) read as zero: such an image is not the
+// original disc.
+struct WbfsLayer final : Layer {
+    explicit WbfsLayer(const std::filesystem::path &path) : source(wbfs_parts(path)) {
+        unsigned char h[12];
+        if (source.size() < 0x200) fail("WBFS header is truncated");
+        source.read_into(0, h, sizeof(h));
+        if (std::memcmp(h, "WBFS", 4)) fail("Not a WBFS image");
+        const unsigned hd_shift = h[8], wbfs_shift = h[9];
+        if (hd_shift < 9 || hd_shift > 12) fail("WBFS sector size is invalid");
+        if (wbfs_shift < 15 || wbfs_shift > 30) fail("WBFS block size is invalid");
+        const uint64_t hd = uint64_t(1) << hd_shift;
+        block = uint64_t(1) << wbfs_shift;
+        const uint64_t wii_sectors = 143432u * 2;
+        const uint64_t blocks = wii_sectors >> (wbfs_shift - 15);
+        const uint64_t info = (0x100 + blocks * 2 + hd - 1) / hd * hd;
+        std::vector<unsigned char> table(size_t(hd - 12));
+        source.read_into(12, table.data(), table.size());
+        size_t slot = table.size();
+        for (size_t i = 0; i < table.size(); ++i)
+            if (table[i]) { slot = i; break; }
+        if (slot == table.size()) fail("WBFS image holds no disc");
+        const uint64_t at = hd + slot * info;
+        if (at > source.size() || info > source.size() - at) fail("WBFS disc table is truncated");
+        std::vector<unsigned char> raw(size_t(0x100 + blocks * 2));
+        source.read_into(at, raw.data(), raw.size());
+        lba.resize(size_t(blocks));
+        uint64_t last = 0;
+        bool any = false;
+        for (uint64_t i = 0; i < blocks; ++i) {
+            lba[size_t(i)] = uint16_t(raw[0x100 + 2 * i] << 8 | raw[0x100 + 2 * i + 1]);
+            if (!lba[size_t(i)]) continue;
+            const uint64_t where = uint64_t(lba[size_t(i)]) * block;
+            if (where > source.size() || block > source.size() - where) fail("WBFS block data is truncated");
+            last = i;
+            any = true;
+        }
+        if (!any || !lba[0]) fail("WBFS image does not store the disc header block");
+        const uint64_t end = (last + 1) * block;
+        logical = end <= NintendoDisc::kWiiSingleLayerSize ? NintendoDisc::kWiiSingleLayerSize
+                                                            : NintendoDisc::kWiiDualLayerSize;
+        if (end > logical && end - block >= logical) fail("WBFS stores a block past the end of the disc");
+        for (uint64_t i = 0; i * block < logical; ++i)
+            if (!lba[size_t(i)]) absent += std::min<uint64_t>(block, logical - i * block);
+    }
+    uint64_t size() const override { return logical; }
+    uint64_t source_size() const override { return source.size(); }
+    uint32_t block_size() const override { return static_cast<uint32_t>(block); }
+    uint64_t absent_bytes() const override { return absent; }
+    bool present(uint64_t at, uint64_t bytes) const override {
+        if (!bytes) return true;
+        for (uint64_t n = at / block; n <= (at + bytes - 1) / block; ++n)
+            if (!lba[size_t(n)]) return false;
+        return true;
+    }
+    void read(uint64_t at, unsigned char *out, uint64_t bytes) override {
+        while (bytes) {
+            const uint64_t number = at / block, offset = at % block;
+            const uint64_t take = std::min<uint64_t>(bytes, block - offset);
+            const uint16_t stored = lba[size_t(number)];
+            if (!stored) {
+                std::memset(out, 0, size_t(take));
+            } else {
+                source.read_into(uint64_t(stored) * block + offset, out, take);
+            }
+            out += take; at += take; bytes -= take;
+        }
+    }
+    SplitSource source;
+    uint64_t block = 0, logical = 0, absent = 0;
+    std::vector<uint16_t> lba;
+};
+
 // WIA and RVZ (big-endian structures; see docs/WiaAndRvz.md).
 struct WiaLayer final : Layer {
     enum Method : unsigned { None = 0, Purge = 1, Bzip2 = 2, Lzma = 3, Lzma2 = 4, Zstd = 5 };
     struct Raw { uint64_t start, end; uint32_t group, count; };
     struct Group { uint64_t offset; uint32_t size; bool compressed; uint32_t packed; };
+    struct RawException { uint32_t offset; unsigned char hash[20]; };
+    // One wia_part_data_t, in clusters relative to the partition data start.
+    struct Segment { uint64_t first, count; uint32_t group, groups; };
+    struct Part {
+        unsigned char key[16] = {};
+        uint64_t data_start = 0, clusters = 0;
+        std::vector<Segment> segments;
+        std::unique_ptr<NintendoAes128> aes;
+        ~Part() { wipe(key, sizeof(key)); }
+    };
+    static constexpr uint32_t kTwoMiB = 0x200000;
+    static constexpr size_t kMaxListBytes = 2 + 0xFFFFu * 22;
 
     explicit WiaLayer(const std::filesystem::path &path) : source(path) {
         if (source.size() < 0x48) fail("WIA/RVZ header is truncated");
@@ -325,28 +508,31 @@ struct WiaLayer final : Layer {
         if (!std::memcmp(head, "WIA\x01", 4)) rvz = false;
         else if (!std::memcmp(head, "RVZ\x01", 4)) rvz = true;
         else fail("Not a WIA/RVZ image");
-        const char *kind = rvz ? "RVZ" : "WIA";
+        kind = rvz ? "RVZ" : "WIA";
         const uint32_t version = be32(head + 4), compatible = be32(head + 8);
-        if (compatible > 0x01000000u) fail(std::string(kind) + " version is newer than this reader");
-        if (version < (rvz ? 0x00030000u : 0x00080000u)) fail(std::string(kind) + " version is too old to read");
+        if (compatible > 0x01000000u) fail(kind + " version is newer than this reader");
+        if (version < (rvz ? 0x00030000u : 0x00080000u)) fail(kind + " version is too old to read");
         unsigned char digest[20];
         nintendo_sha1(head, 0x34, digest);
-        if (std::memcmp(digest, head + 0x34, 20)) fail(std::string(kind) + " file header hash does not match");
+        if (std::memcmp(digest, head + 0x34, 20)) fail(kind + " file header hash does not match");
         const uint32_t disc_size = be32(head + 0x0C);
         iso_size = be64(head + 0x24);
-        if (be64(head + 0x2C) != source.size()) fail(std::string(kind) + " file size does not match its header");
-        if (iso_size == 0 || iso_size > kMaxDiscSize) fail(std::string(kind) + " disc size is invalid");
+        if (be64(head + 0x2C) != source.size()) fail(kind + " file size does not match its header");
+        if (iso_size == 0 || iso_size > kMaxDiscSize) fail(kind + " disc size is invalid");
         if (disc_size < 0xD5 || disc_size > 0x1000 || disc_size > source.size() - 0x48)
-            fail(std::string(kind) + " disc structure size is invalid");
+            fail(kind + " disc structure size is invalid");
         std::vector<unsigned char> disc = source.read(0x48, disc_size);
         nintendo_sha1(disc.data(), disc.size(), digest);
-        if (std::memcmp(digest, head + 0x10, 20)) fail(std::string(kind) + " disc structure hash does not match");
+        if (std::memcmp(digest, head + 0x10, 20)) fail(kind + " disc structure hash does not match");
         disc.resize(std::max<size_t>(disc.size(), 0xDC), 0);
-        const uint32_t disc_type = be32(disc.data());
+        disc_type = be32(disc.data());
         method = be32(disc.data() + 4);
         chunk = be32(disc.data() + 0x0C);
         std::memcpy(dhead, disc.data() + 0x10, sizeof(dhead));
         const uint32_t parts = be32(disc.data() + 0x90);
+        const uint32_t part_size = be32(disc.data() + 0x94);
+        const uint64_t part_offset = be64(disc.data() + 0x98);
+        const unsigned char *part_hash = disc.data() + 0xA0;
         const uint32_t raw_count = be32(disc.data() + 0xB4);
         const uint64_t raw_offset = be64(disc.data() + 0xB8);
         const uint32_t raw_stored = be32(disc.data() + 0xC0);
@@ -354,24 +540,22 @@ struct WiaLayer final : Layer {
         const uint64_t group_offset = be64(disc.data() + 0xC8);
         const uint32_t group_stored = be32(disc.data() + 0xD0);
         props_size = disc[0xD4];
-        if (props_size > 7 || 0xD5u + props_size > disc_size) fail(std::string(kind) + " compressor data is invalid");
+        if (props_size > 7 || 0xD5u + props_size > disc_size) fail(kind + " compressor data is invalid");
         std::memcpy(props, disc.data() + 0xD5, props_size);
-        if (disc_type == 2) wii_unsupported();
-        if (disc_type != 1) fail(std::string(kind) + " image does not hold a GameCube disc");
-        if (parts != 0) fail(std::string(kind) + " GameCube image declares Wii partitions");
+        if (disc_type != 1 && disc_type != 2) fail(kind + " image does not hold a GameCube or Wii disc");
+        if (disc_type == 1 && parts != 0) fail(kind + " GameCube image declares Wii partitions");
         if (rvz ? (method == Purge || method > Zstd) : method > Lzma2)
-            fail(std::string(kind) + " compression method is unsupported");
+            fail(kind + " compression method is unsupported");
         if ((method == Lzma && props_size != 5) || (method == Lzma2 && props_size != 1))
-            fail(std::string(kind) + " LZMA properties are invalid");
-        const uint32_t two_mib = 0x200000;
-        const bool small = rvz && chunk < two_mib && chunk >= 0x8000 && !(chunk & (chunk - 1));
-        if (!small && (chunk == 0 || chunk % two_mib)) fail(std::string(kind) + " chunk size is invalid");
-        if (chunk > 0x10000000u) fail(std::string(kind) + " chunk size exceeds its resource bound");
+            fail(kind + " LZMA properties are invalid");
+        const bool small = rvz && chunk < kTwoMiB && chunk >= 0x8000 && !(chunk & (chunk - 1));
+        if (!small && (chunk == 0 || chunk % kTwoMiB)) fail(kind + " chunk size is invalid");
+        if (chunk > 0x10000000u) fail(kind + " chunk size exceeds its resource bound");
 
         const uint64_t raw_bytes = uint64_t(raw_count) * 0x18;
         const uint64_t group_entry = rvz ? 12 : 8;
         const uint64_t group_bytes = uint64_t(group_count) * group_entry;
-        if (raw_bytes > kTableBudget || group_bytes > kTableBudget) fail(std::string(kind) + " tables exceed their resource bound");
+        if (raw_bytes > kTableBudget || group_bytes > kTableBudget) fail(kind + " tables exceed their resource bound");
         std::vector<unsigned char> raw_table = table(raw_offset, raw_stored, raw_bytes);
         std::vector<unsigned char> group_table = table(group_offset, group_stored, group_bytes);
         groups.resize(group_count);
@@ -384,15 +568,17 @@ struct WiaLayer final : Layer {
             out.compressed = rvz ? (size >> 31) != 0 : method != None;
             out.packed = rvz ? be32(g + 8) : 0;
             if (out.offset > source.size() || out.size > source.size() - out.offset)
-                fail(std::string(kind) + " group data is truncated");
-            if (out.size > uint64_t(chunk) * 2 + 0x100000) fail(std::string(kind) + " group exceeds its resource bound");
-            if (out.packed > uint64_t(chunk) * 2 + 0x100000) fail(std::string(kind) + " packed group exceeds its resource bound");
+                fail(kind + " group data is truncated");
+            if (out.size > uint64_t(chunk) * 2 + 0x100000 + lists() * kMaxListBytes)
+                fail(kind + " group exceeds its resource bound");
+            if (out.packed > uint64_t(chunk) * 2 + 0x100000 + lists() * kMaxListBytes)
+                fail(kind + " packed group exceeds its resource bound");
         }
         raws.reserve(raw_count);
         for (uint32_t i = 0; i < raw_count; ++i) {
             const unsigned char *r = raw_table.data() + i * 0x18;
             const uint64_t offset = be64(r), size = be64(r + 8);
-            if (offset > iso_size || size > iso_size - offset) fail(std::string(kind) + " raw data lies outside the disc");
+            if (offset > iso_size || size > iso_size - offset) fail(kind + " raw data lies outside the disc");
             Raw entry;
             entry.start = offset & ~uint64_t(0x7FFF);
             entry.end = offset + size;
@@ -400,57 +586,148 @@ struct WiaLayer final : Layer {
             entry.count = be32(r + 0x14);
             const uint64_t need = size ? (entry.end - entry.start + chunk - 1) / chunk : 0;
             if (entry.count != need || entry.group > group_count || entry.count > group_count - entry.group)
-                fail(std::string(kind) + " raw data group range is invalid");
+                fail(kind + " raw data group range is invalid");
             if (size) raws.push_back(entry);
         }
         std::sort(raws.begin(), raws.end(), [](const Raw &a, const Raw &b) { return a.start < b.start; });
         for (size_t i = 1; i < raws.size(); ++i)
-            if (raws[i].start < raws[i - 1].end) fail(std::string(kind) + " raw data ranges overlap");
+            if (raws[i].start < raws[i - 1].end) fail(kind + " raw data ranges overlap");
+        if (parts) read_partitions(parts, part_size, part_offset, part_hash, group_count);
     }
+
+    // wia_part_t: u8 part_key[16], then two wia_part_data_t {first_sector,
+    // n_sectors, group_index, n_groups}. Sectors are 0x8000 disc bytes.
+    void read_partitions(uint32_t count, uint32_t entry_size, uint64_t offset, const unsigned char *hash,
+                         uint32_t group_count) {
+        if (entry_size == 0 || entry_size > 0x1000 || count > 0x1000) fail(kind + " partition table is invalid");
+        const uint64_t bytes = uint64_t(count) * entry_size;
+        if (offset > source.size() || bytes > source.size() - offset) fail(kind + " partition table is truncated");
+        std::vector<unsigned char> raw = source.read(offset, bytes);
+        unsigned char digest[20];
+        nintendo_sha1(raw.data(), raw.size(), digest);
+        if (std::memcmp(digest, hash, 20)) fail(kind + " partition table hash does not match");
+        const uint64_t per_group = chunk / kWiiCluster;
+        for (uint32_t i = 0; i < count; ++i) {
+            unsigned char entry[0x30] = {};
+            std::memcpy(entry, raw.data() + uint64_t(i) * entry_size, std::min<size_t>(entry_size, sizeof(entry)));
+            auto part = std::make_unique<Part>();
+            std::memcpy(part->key, entry, 16);
+            wipe(entry, 16);
+            uint64_t next = 0;
+            bool first = true;
+            for (int k = 0; k < 2; ++k) {
+                const unsigned char *pd = entry + 16 + 16 * k;
+                const uint64_t sector = be32(pd), sectors = be32(pd + 4);
+                const uint32_t group = be32(pd + 8), n_groups = be32(pd + 12);
+                if (!sectors) continue;
+                if (first) { part->data_start = sector * kWiiCluster; next = sector; first = false; }
+                if (sector != next) fail(kind + " partition data segments are not contiguous");
+                if ((sector + sectors) * kWiiCluster > iso_size) fail(kind + " partition data lies outside the disc");
+                if (n_groups != (sectors + per_group - 1) / per_group || group > group_count ||
+                    n_groups > group_count - group)
+                    fail(kind + " partition data group range is invalid");
+                part->segments.push_back(Segment{sector - part->data_start / kWiiCluster, sectors, group, n_groups});
+                next = sector + sectors;
+            }
+            if (first) continue;  // a partition without encrypted data
+            part->clusters = next - part->data_start / kWiiCluster;
+            part->aes = std::make_unique<NintendoAes128>(part->key);
+            for (const auto &other : partitions) {
+                const uint64_t a = other->data_start, b = a + other->clusters * kWiiCluster;
+                const uint64_t c = part->data_start, d = c + part->clusters * kWiiCluster;
+                if (c < b && a < d) fail(kind + " partitions overlap");
+            }
+            const uint64_t end = part->data_start + part->clusters * kWiiCluster;
+            for (const Raw &r : raws)
+                if (part->data_start < r.end && r.start < end) fail(kind + " raw data overlaps partition data");
+            partitions.push_back(std::move(part));
+        }
+        std::sort(partitions.begin(), partitions.end(),
+                  [](const std::unique_ptr<Part> &a, const std::unique_ptr<Part> &b) { return a->data_start < b->data_start; });
+    }
+
+    uint64_t lists() const { return chunk >= kTwoMiB ? chunk / kTwoMiB : 1; }
 
     std::vector<unsigned char> table(uint64_t offset, uint64_t stored_size, uint64_t size) {
         std::vector<unsigned char> out(size_t(size), 0);
         if (!size) return out;
         if (offset > source.size() || stored_size > source.size() - offset || stored_size > kTableBudget)
-            fail(rvz ? "RVZ table is truncated" : "WIA table is truncated");
+            fail(kind + " table is truncated");
         std::vector<unsigned char> raw = source.read(offset, stored_size, kTableBudget);
-        decode(method, raw.data(), raw.size(), out.data(), out.size());
+        decode(method, raw.data(), raw.size(), 0, out.data(), out.size());
         return out;
     }
 
-    void decode(unsigned how, const unsigned char *in, size_t in_size, unsigned char *out, size_t size) {
+    // PURGE: segments {u32 offset, u32 size, data} after `skip` bytes (the
+    // uncompressed exception lists), then a SHA-1 of everything before it.
+    void purge(const unsigned char *in, size_t in_size, size_t skip, unsigned char *out, size_t size) {
+        if (in_size < 20 || skip > in_size - 20) fail("WIA purge data is truncated");
+        const size_t body = in_size - 20;
+        unsigned char digest[20];
+        nintendo_sha1(in, body, digest);
+        if (std::memcmp(digest, in + body, 20)) fail("WIA purge data hash does not match");
+        std::memset(out, 0, size);
+        size_t pos = skip;
+        uint64_t previous = 0;
+        while (pos < body) {
+            if (body - pos < 8) fail("WIA purge segment is truncated");
+            const uint64_t at = be32(in + pos), length = be32(in + pos + 4);
+            pos += 8;
+            if (at < previous || at > size || length > size - at) fail("WIA purge segment is outside its chunk");
+            if (length > body - pos) fail("WIA purge segment data is truncated");
+            std::memcpy(out + at, in + pos, size_t(length));
+            pos += size_t(length);
+            previous = at + length;
+        }
+    }
+
+    // Decodes exactly `size` bytes (tables and raw data).
+    void decode(unsigned how, const unsigned char *in, size_t in_size, size_t skip, unsigned char *out, size_t size) {
         switch (how) {
         case None:
-            if (in_size < size) fail(rvz ? "RVZ stored data is truncated" : "WIA stored data is truncated");
+            if (in_size < size) fail(kind + " stored data is truncated");
             std::memcpy(out, in, size);
             return;
-        case Purge: {
-            if (in_size < 20) fail("WIA purge data is truncated");
-            const size_t body = in_size - 20;
-            unsigned char digest[20];
-            nintendo_sha1(in, body, digest);
-            if (std::memcmp(digest, in + body, 20)) fail("WIA purge data hash does not match");
-            std::memset(out, 0, size);
-            size_t pos = 0;
-            uint64_t previous = 0;
-            while (pos < body) {
-                if (body - pos < 8) fail("WIA purge segment is truncated");
-                const uint64_t at = be32(in + pos), length = be32(in + pos + 4);
-                pos += 8;
-                if (at < previous || at > size || length > size - at) fail("WIA purge segment is outside its chunk");
-                if (length > body - pos) fail("WIA purge segment data is truncated");
-                std::memcpy(out + at, in + pos, size_t(length));
-                pos += size_t(length);
-                previous = at + length;
-            }
-            return;
-        }
+        case Purge: purge(in, in_size, skip, out, size); return;
         case Bzip2: nintendo_decode_bzip2(in, in_size, out, size); return;
         case Lzma: nintendo_decode_lzma(props, 5, in, in_size, out, size); return;
         case Lzma2: nintendo_decode_lzma2(props[0], in, in_size, out, size); return;
         case Zstd: nintendo_decode_zstd(in, in_size, out, size); return;
         default: fail("WIA/RVZ compression method is unsupported");
         }
+    }
+
+    size_t decode_upto(unsigned how, const unsigned char *in, size_t in_size, unsigned char *out, size_t capacity) {
+        switch (how) {
+        case Bzip2: return nintendo_decode_bzip2_upto(in, in_size, out, capacity);
+        case Lzma: return nintendo_decode_lzma_upto(props, 5, in, in_size, out, capacity);
+        case Lzma2: return nintendo_decode_lzma2_upto(props[0], in, in_size, out, capacity);
+        case Zstd: return nintendo_decode_zstd_upto(in, in_size, out, capacity);
+        default: fail("WIA/RVZ compression method is unsupported");
+        }
+    }
+
+    // wia_except_list_t: u16 count, then {u16 offset, u8 hash[20]} entries.
+    size_t parse_lists(const unsigned char *in, size_t in_size, uint64_t count,
+                       std::vector<std::vector<RawException>> *out) {
+        size_t pos = 0;
+        if (out) out->assign(size_t(count), {});
+        for (uint64_t j = 0; j < count; ++j) {
+            if (in_size - pos < 2) fail(kind + " hash exception list is truncated");
+            const size_t n = size_t(in[pos]) << 8 | in[pos + 1];
+            pos += 2;
+            if (n * 22 > in_size - pos) fail(kind + " hash exception list is truncated");
+            if (out) {
+                auto &list = (*out)[size_t(j)];
+                list.resize(n);
+                for (size_t e = 0; e < n; ++e) {
+                    list[e].offset = uint32_t(in[pos + 22 * e]) << 8 | in[pos + 22 * e + 1];
+                    std::memcpy(list[e].hash, in + pos + 22 * e + 2, 20);
+                }
+            }
+            pos += n * 22;
+        }
+        return pos;
     }
 
     void unpack(const unsigned char *in, size_t in_size, unsigned char *out, size_t size, uint64_t disc_at) {
@@ -480,25 +757,159 @@ struct WiaLayer final : Layer {
         if (done != size) fail("RVZ packed data is shorter than its chunk");
     }
 
+    // Decodes one group into `data` (`length` bytes). Partition groups start
+    // with `list_count` exception lists; NONE and PURGE store them
+    // uncompressed and pad them to 4 bytes. RVZ junk offsets are relative to
+    // `junk_at` (disc offset, or partition data offset without hashes).
+    void load_group(uint32_t number, uint64_t length, uint64_t list_count, uint64_t junk_at,
+                    std::vector<unsigned char> &data, std::vector<std::vector<RawException>> *exceptions) {
+        const Group &g = groups[number];
+        data.assign(size_t(length), 0);
+        if (exceptions) exceptions->assign(size_t(list_count), {});
+        if (g.size == 0) return;
+        stored.resize(g.size);
+        source.read_into(g.offset, stored.data(), g.size);
+        const unsigned how = g.compressed ? method : unsigned(None);
+        const unsigned char *body = nullptr;
+        size_t body_size = 0, lists_size = 0;
+        if (how == None || how == Purge) {
+            lists_size = list_count ? parse_lists(stored.data(), stored.size(), list_count, exceptions) : 0;
+            const size_t start = list_count ? size_t(align4(lists_size)) : 0;
+            if (start > stored.size()) fail(kind + " hash exception list is truncated");
+            if (how == Purge) {
+                expanded.resize(size_t(length));
+                purge(stored.data(), stored.size(), start, expanded.data(), expanded.size());
+                body = expanded.data();
+                body_size = expanded.size();
+            } else {
+                body = stored.data() + start;
+                body_size = stored.size() - start;
+            }
+        } else {
+            const uint64_t payload = rvz && g.packed ? std::max<uint64_t>(g.packed, length) : length;
+            const uint64_t capacity = payload + list_count * kMaxListBytes;
+            expanded.resize(size_t(capacity));
+            const size_t produced = decode_upto(how, stored.data(), stored.size(), expanded.data(), expanded.size());
+            lists_size = list_count ? parse_lists(expanded.data(), produced, list_count, exceptions) : 0;
+            body = expanded.data() + lists_size;
+            body_size = produced - lists_size;
+        }
+        if (rvz && g.packed) {
+            // rvz_packed_size counts the packed stream only, not the exception
+            // lists (and their padding) in front of it.
+            if (g.packed != body_size) fail("RVZ packed size does not match its group");
+            unpack(body, body_size, data.data(), data.size(), junk_at);
+        } else {
+            if (body_size < length) fail(kind + " group data is shorter than its chunk");
+            if (how != None && how != Purge && body_size != length)
+                fail(kind + " group data does not decode to its chunk size");
+            std::memcpy(data.data(), body, size_t(length));
+        }
+    }
+
     const std::vector<unsigned char> &load(uint32_t number, uint64_t disc_at, uint64_t length) {
         if (cached == number) return decoded;
         cached = UINT32_MAX;
-        const Group &g = groups[number];
-        decoded.assign(size_t(length), 0);
-        if (g.size != 0) {
-            stored.resize(g.size);
-            source.read_into(g.offset, stored.data(), g.size);
-            const unsigned how = g.compressed ? method : unsigned(None);
-            if (rvz && g.packed) {
-                packed.resize(g.packed);
-                decode(how, stored.data(), stored.size(), packed.data(), packed.size());
-                unpack(packed.data(), packed.size(), decoded.data(), decoded.size(), disc_at);
-            } else {
-                decode(how, stored.data(), stored.size(), decoded.data(), decoded.size());
-            }
-        }
+        load_group(number, length, 0, disc_at, decoded, nullptr);
         cached = number;
         return decoded;
+    }
+
+    // Decrypted cluster data of one partition group plus its exceptions as
+    // absolute (cluster, offset) positions.
+    void part_group(const Part &part, const Segment &seg, uint64_t k) {
+        const uint32_t number = seg.group + static_cast<uint32_t>(k);
+        if (pcached == number) return;
+        pcached = UINT32_MAX;
+        const uint64_t per_group = chunk / kWiiCluster;
+        const uint64_t first = seg.first + k * per_group;
+        const uint64_t count = std::min(per_group, seg.count - k * per_group);
+        std::vector<std::vector<RawException>> lists_raw;
+        load_group(number, count * kWiiClusterData, lists(), first * kWiiClusterData, pdata, &lists_raw);
+        pexceptions.clear();
+        for (size_t j = 0; j < lists_raw.size(); ++j) {
+            const uint64_t base = first + (chunk >= kTwoMiB ? j * kWiiHashGroup : 0);
+            for (const RawException &r : lists_raw[j]) {
+                const uint64_t cluster = base + r.offset / kWiiHashBytes;
+                const uint32_t offset = static_cast<uint32_t>(r.offset % kWiiHashBytes);
+                if (offset > kWiiHashBytes - 20) fail(kind + " hash exception crosses its hash block");
+                if (cluster >= part.clusters) continue;
+                HashException e;
+                e.cluster = cluster;
+                e.offset = offset;
+                std::memcpy(e.hash, r.hash, 20);
+                pexceptions.push_back(e);
+            }
+        }
+        pcached = number;
+    }
+
+    const Segment &segment_of(const Part &part, uint64_t cluster) const {
+        for (const Segment &s : part.segments)
+            if (cluster >= s.first && cluster - s.first < s.count) return s;
+        fail(kind + " partition cluster is outside its data segments");
+    }
+
+    // Encrypted clusters of one 64-cluster hash group, rebuilt bit-exact.
+    void rebuild(Part &part, uint64_t hash_group) {
+        if (rcached_part == &part && rcached_group == hash_group) return;
+        rcached_part = nullptr;
+        const uint64_t first = hash_group * kWiiHashGroup;
+        const uint64_t count = std::min(kWiiHashGroup, part.clusters - first);
+        rdata.assign(size_t(kWiiHashGroup * kWiiClusterData), 0);
+        std::vector<HashException> exceptions;
+        uint32_t seen = UINT32_MAX;
+        for (uint64_t c = first; c < first + count; ++c) {
+            const Segment &seg = segment_of(part, c);
+            const uint64_t per_group = chunk / kWiiCluster;
+            const uint64_t k = (c - seg.first) / per_group;
+            part_group(part, seg, k);
+            if (seen != pcached) {
+                exceptions.insert(exceptions.end(), pexceptions.begin(), pexceptions.end());
+                seen = pcached;
+            }
+            const uint64_t within = (c - seg.first) % per_group;
+            std::memcpy(rdata.data() + (c - first) * kWiiClusterData, pdata.data() + within * kWiiClusterData,
+                        size_t(kWiiClusterData));
+        }
+        renc.resize(size_t(kWiiHashGroup * kWiiCluster));
+        wii_hash_and_encrypt(*part.aes, rdata.data(), count, exceptions, first, renc.data());
+        rcached_part = &part;
+        rcached_group = hash_group;
+    }
+
+    Part *partition_at(uint64_t at) const {
+        for (const auto &p : partitions)
+            if (at >= p->data_start && at - p->data_start < p->clusters * kWiiCluster) return p.get();
+        return nullptr;
+    }
+    Part *partition_starting(uint64_t data_start) const {
+        for (const auto &p : partitions)
+            if (p->data_start == data_start) return p.get();
+        return nullptr;
+    }
+
+    bool wii_partition_key(uint64_t data_start, unsigned char key[16]) const override {
+        const Part *p = partition_starting(data_start);
+        if (!p) return false;
+        std::memcpy(key, p->key, 16);
+        return true;
+    }
+    void wii_decrypted(uint64_t data_start, uint64_t at, unsigned char *out, uint64_t bytes) override {
+        Part *p = partition_starting(data_start);
+        if (!p) fail(kind + " does not store this partition");
+        if (at > p->clusters * kWiiClusterData || bytes > p->clusters * kWiiClusterData - at)
+            fail("Wii partition read is outside the partition");
+        const uint64_t per_group = chunk / kWiiCluster;
+        while (bytes) {
+            const uint64_t c = at / kWiiClusterData, offset = at % kWiiClusterData;
+            const Segment &seg = segment_of(*p, c);
+            part_group(*p, seg, (c - seg.first) / per_group);
+            const uint64_t within = (c - seg.first) % per_group;
+            const uint64_t take = std::min<uint64_t>(bytes, kWiiClusterData - offset);
+            std::memcpy(out, pdata.data() + within * kWiiClusterData + offset, size_t(take));
+            out += take; at += take; bytes -= take;
+        }
     }
 
     uint64_t size() const override { return iso_size; }
@@ -509,12 +920,25 @@ struct WiaLayer final : Layer {
         const uint64_t first = at, total = bytes;
         unsigned char *begin = out;
         while (bytes) {
+            if (Part *part = partition_at(at)) {
+                const uint64_t relative = at - part->data_start;
+                const uint64_t group = relative / (kWiiHashGroup * kWiiCluster);
+                rebuild(*part, group);
+                const uint64_t offset = relative % (kWiiHashGroup * kWiiCluster);
+                const uint64_t available = std::min<uint64_t>(kWiiHashGroup, part->clusters - group * kWiiHashGroup) * kWiiCluster;
+                const uint64_t take = std::min<uint64_t>(bytes, available - offset);
+                std::memcpy(out, renc.data() + offset, size_t(take));
+                out += take; at += take; bytes -= take;
+                continue;
+            }
             auto it = std::upper_bound(raws.begin(), raws.end(), at,
                                        [](uint64_t v, const Raw &r) { return v < r.start; });
             const Raw *raw = nullptr;
             if (it != raws.begin() && at < std::prev(it)->end) raw = &*std::prev(it);
             if (!raw) {
-                const uint64_t next = it == raws.end() ? UINT64_MAX : it->start;
+                uint64_t next = it == raws.end() ? UINT64_MAX : it->start;
+                for (const auto &p : partitions)
+                    if (p->data_start > at) next = std::min(next, p->data_start);
                 const uint64_t take = std::min<uint64_t>(bytes, next - at);
                 std::memset(out, 0, size_t(take));
                 out += take; at += take; bytes -= take;
@@ -538,6 +962,8 @@ struct WiaLayer final : Layer {
 
     ByteSource source;
     bool rvz = false;
+    std::string kind;
+    uint32_t disc_type = 0;
     unsigned method = 0;
     uint32_t chunk = 0;
     uint64_t iso_size = 0;
@@ -546,8 +972,12 @@ struct WiaLayer final : Layer {
     unsigned props_size = 0;
     std::vector<Raw> raws;
     std::vector<Group> groups;
-    std::vector<unsigned char> stored, packed, decoded;
-    uint32_t cached = UINT32_MAX;
+    std::vector<std::unique_ptr<Part>> partitions;
+    std::vector<unsigned char> stored, expanded, decoded, pdata, rdata, renc;
+    std::vector<HashException> pexceptions;
+    uint32_t cached = UINT32_MAX, pcached = UINT32_MAX;
+    Part *rcached_part = nullptr;
+    uint64_t rcached_group = 0;
     NintendoJunk junk;
 };
 
@@ -568,7 +998,7 @@ struct NkitLayer final : Layer {
         inner->read_checked(0, h, sizeof(h));
         if (std::memcmp(h + 0x200, "NKIT v01", 8)) fail("NKit header version is unsupported");
         if (!gamecube_header(h)) {
-            if (wii_header(h)) fail("Wii NKit images are not supported by this reader yet");
+            if (wii_header(h)) fail("Wii NKit images are not supported by this reader");
             fail("NKit image does not hold a GameCube disc");
         }
         crc = be32(h + 0x208);
@@ -812,7 +1242,8 @@ bool NintendoDisc::probe(const std::filesystem::path &path) noexcept {
         if (is_gamecube_ciso(h, size_t(have))) return true;
         if (le32(h) == kGczMagic) return true;
         if (!std::memcmp(h, "WIA\x01", 4) || !std::memcmp(h, "RVZ\x01", 4)) return true;
-        return have >= 0x20 && gamecube_header(h);
+        if (!std::memcmp(h, "WBFS", 4)) return true;
+        return have >= 0x20 && (gamecube_header(h) || wii_header(h));
     } catch (...) {
         return false;
     }
@@ -873,6 +1304,175 @@ void nkit_stamp_write(const std::filesystem::path &cache, const std::filesystem:
 }
 } // namespace
 
+// ---- Wii partitions ---------------------------------------------------------
+struct NintendoDisc::WiiState {
+    struct Entry {
+        bool from_file = false;        // WIA/RVZ: decrypted data and title key in the file
+        bool checked = false;          // the title key passed the first-cluster hash check
+        unsigned char encrypted_key[16] = {};
+        unsigned char title_id[8] = {};
+        std::unique_ptr<NintendoAes128> aes;
+    };
+    std::vector<Entry> entries;
+    size_t cached_index = SIZE_MAX;
+    uint64_t cached_group = UINT64_MAX;
+    std::vector<unsigned char> encrypted, plain;
+};
+
+void NintendoDisc::open_wii() {
+    wii_ = std::make_unique<WiiState>();
+    unsigned char info[32];
+    if (layer_->size() < kWiiPartitionTable + sizeof(info)) fail("Wii partition table is truncated");
+    layer_->read_checked(kWiiPartitionTable, info, sizeof(info));
+    for (uint32_t table = 0; table < 4; ++table) {
+        const uint32_t count = be32(info + 8 * table);
+        const uint64_t at = uint64_t(be32(info + 8 * table + 4)) << 2;
+        if (!count) continue;
+        if (count > 64) fail("Wii partition table is invalid");
+        if (at > layer_->size() || uint64_t(count) * 8 > layer_->size() - at) fail("Wii partition table is truncated");
+        std::vector<unsigned char> entries(size_t(count) * 8);
+        layer_->read_checked(at, entries.data(), entries.size());
+        for (uint32_t i = 0; i < count; ++i) {
+            WiiPartition p;
+            p.table = table;
+            p.offset = uint64_t(be32(entries.data() + 8 * i)) << 2;
+            p.type = be32(entries.data() + 8 * i + 4);
+            unsigned char head[0x2C0];
+            if (p.offset > layer_->size() || sizeof(head) > layer_->size() - p.offset)
+                fail("Wii partition header lies outside the disc");
+            layer_->read_checked(p.offset, head, sizeof(head));
+            // Ticket: encrypted title key 0x1BF, title ID 0x1DC, common-key
+            // index 0x1F1. Header: data offset >> 2 at 0x2B8, size >> 2 at 0x2BC.
+            WiiState::Entry entry;
+            std::memcpy(entry.encrypted_key, head + 0x1BF, 16);
+            std::memcpy(entry.title_id, head + 0x1DC, 8);
+            char hex[17];
+            for (int k = 0; k < 8; ++k) std::snprintf(hex + 2 * k, 3, "%02X", head[0x1DC + k]);
+            p.title_id = hex;
+            p.common_key_index = head[0x1F1];
+            p.data_offset = p.offset + (uint64_t(be32(head + 0x2B8)) << 2);
+            p.data_size = uint64_t(be32(head + 0x2BC)) << 2;
+            if (p.data_offset < p.offset || p.data_offset > layer_->size() || p.data_size > layer_->size() - p.data_offset)
+                fail("Wii partition data lies outside the disc");
+            if (p.data_offset % kWiiCluster || p.data_size % kWiiCluster) fail("Wii partition data is not cluster aligned");
+            p.user_size = p.data_size / kWiiCluster * kWiiClusterData;
+            unsigned char key[16];
+            if (layer_->wii_partition_key(p.data_offset, key)) {
+                entry.from_file = true;
+                entry.checked = true;
+                wipe(key, sizeof(key));
+            }
+            partitions_.push_back(p);
+            wii_->entries.push_back(std::move(entry));
+        }
+    }
+    refresh_wii_keys();
+}
+
+void NintendoDisc::refresh_wii_keys() {
+    if (!wii_) return;
+    for (size_t i = 0; i < partitions_.size(); ++i) {
+        WiiPartition &p = partitions_[i];
+        WiiState::Entry &e = wii_->entries[i];
+        if (e.from_file) {
+            p.decryptable = true;
+            p.requirement.clear();
+            continue;
+        }
+        e.aes.reset();
+        e.checked = false;
+        if (p.common_key_index >= 3) {
+            p.decryptable = false;
+            p.requirement = "Wii partition uses unknown common key index " + std::to_string(p.common_key_index);
+            continue;
+        }
+        const NintendoKey &common = keys_.wii_common[p.common_key_index];
+        if (!common.present) {
+            p.decryptable = false;
+            p.requirement = "Wii common key " + std::to_string(p.common_key_index) +
+                            " is required; supply it with NintendoDisc::supply_keys";
+            continue;
+        }
+        // Title key = AES-128-CBC-decrypt(common key, IV = title ID || 0^8).
+        unsigned char iv[16] = {}, title_key[16];
+        std::memcpy(iv, e.title_id, 8);
+        {
+            NintendoAes128 aes(common.bytes);
+            aes.cbc_decrypt(iv, e.encrypted_key, title_key, 16);
+        }
+        e.aes = std::make_unique<NintendoAes128>(title_key);
+        wipe(title_key, sizeof(title_key));
+        p.decryptable = true;
+        p.requirement.clear();
+    }
+    wii_->cached_index = SIZE_MAX;
+    wii_->cached_group = UINT64_MAX;
+    wipe(wii_->plain.data(), wii_->plain.size());
+}
+
+void NintendoDisc::supply_keys(const NintendoKeys &keys) {
+    keys_ = keys;
+    refresh_wii_keys();
+}
+
+const std::vector<NintendoDisc::WiiPartition> &NintendoDisc::wii_partitions() const { return partitions_; }
+
+void NintendoDisc::read_wii_partition(size_t index, uint64_t at, void *destination, uint64_t bytes) {
+    if (index >= partitions_.size()) fail("Wii partition index is out of range");
+    const WiiPartition &p = partitions_[index];
+    if (at > p.user_size || bytes > p.user_size - at || (bytes && !destination))
+        fail("Wii partition read is outside the partition");
+    if (!p.decryptable) fail("Wii partition " + std::to_string(index) + " cannot be decrypted: " + p.requirement);
+    auto *out = static_cast<unsigned char *>(destination);
+    WiiState::Entry &e = wii_->entries[index];
+    if (e.from_file) {
+        if (bytes) layer_->wii_decrypted(p.data_offset, at, out, bytes);
+        return;
+    }
+    const uint64_t clusters = p.data_size / kWiiCluster;
+    if (!e.checked && clusters) {
+        // A wrong common key yields data that does not match its own H0.
+        unsigned char cluster[kWiiCluster], hashes[kWiiHashBytes], digest[20];
+        static const unsigned char zero_iv[16] = {};
+        layer_->read_checked(p.data_offset, cluster, sizeof(cluster));
+        e.aes->cbc_decrypt(zero_iv, cluster, hashes, sizeof(hashes));
+        std::vector<unsigned char> data(static_cast<size_t>(kWiiClusterData));
+        wii_decrypt_cluster(*e.aes, cluster, data.data());
+        nintendo_sha1(data.data(), 0x400, digest);
+        const bool match = !std::memcmp(digest, hashes, 20);
+        wipe(data.data(), data.size());
+        if (!match)
+            fail("Wii partition " + std::to_string(index) + " does not decrypt with the supplied Wii common key " +
+                 std::to_string(p.common_key_index) + " (H0 hash mismatch)");
+        e.checked = true;
+    }
+    while (bytes) {
+        const uint64_t c = at / kWiiClusterData;
+        const uint64_t group = c / kWiiHashGroup;
+        if (wii_->cached_index != index || wii_->cached_group != group) {
+            const uint64_t first = group * kWiiHashGroup;
+            const uint64_t count = std::min(kWiiHashGroup, clusters - first);
+            wii_->encrypted.resize(size_t(count * kWiiCluster));
+            wii_->plain.resize(size_t(count * kWiiClusterData));
+            const uint64_t disc_at = p.data_offset + first * kWiiCluster;
+            layer_->read_checked(disc_at, wii_->encrypted.data(), wii_->encrypted.size());
+            for (uint64_t k = 0; k < count; ++k) {
+                unsigned char *plain = wii_->plain.data() + k * kWiiClusterData;
+                if (layer_->present(disc_at + k * kWiiCluster, kWiiCluster))
+                    wii_decrypt_cluster(*e.aes, wii_->encrypted.data() + k * kWiiCluster, plain);
+                else
+                    std::memset(plain, 0, size_t(kWiiClusterData));
+            }
+            wii_->cached_index = index;
+            wii_->cached_group = group;
+        }
+        const uint64_t offset = at - group * kWiiHashGroup * kWiiClusterData;
+        const uint64_t take = std::min<uint64_t>(bytes, wii_->plain.size() - offset);
+        std::memcpy(out, wii_->plain.data() + offset, size_t(take));
+        out += take; at += take; bytes -= take;
+    }
+}
+
 NintendoDisc::NintendoDisc(const std::filesystem::path &path) : NintendoDisc(path, Options{}) {}
 
 NintendoDisc::NintendoDisc(const std::filesystem::path &path, const Options &options) {
@@ -882,19 +1482,28 @@ NintendoDisc::NintendoDisc(const std::filesystem::path &path, const Options &opt
         if (source.size() < 8) fail("Disc image is truncated");
         source.read_into(0, magic, 8);
     }
-    bool container_declares_gamecube = false;
+    int declared = -1;  // platform a container header declares: 0 GameCube, 1 Wii
     if (is_gamecube_ciso(magic, sizeof(magic))) {
         container_ = Container::GameCubeCiso;
         layer_ = std::make_unique<GameCubeCisoLayer>(path);
     } else if (le32(magic) == kGczMagic) {
         container_ = Container::Gcz;
         auto gcz = std::make_unique<GczLayer>(path);
-        container_declares_gamecube = gcz->sub_type == 0;
+        declared = gcz->sub_type == 0 ? 0 : 1;
         layer_ = std::move(gcz);
     } else if (!std::memcmp(magic, "WIA\x01", 4) || !std::memcmp(magic, "RVZ\x01", 4)) {
         container_ = magic[0] == 'R' ? Container::Rvz : Container::Wia;
-        layer_ = std::make_unique<WiaLayer>(path);
-        container_declares_gamecube = true;  // disc_type 1 is required above
+        auto wia = std::make_unique<WiaLayer>(path);
+        declared = wia->disc_type == 1 ? 0 : 1;
+        // wia_disc_t is hash-checked, so its disc type must agree with the header.
+        if ((declared == 1 && gamecube_header(wia->dhead)) || (declared == 0 && wii_header(wia->dhead)))
+            fail(std::string(container_ == Container::Rvz ? "RVZ" : "WIA") + " disc type disagrees with its " +
+                 (declared ? "GameCube" : "Wii") + " disc header (declared " + (declared ? "Wii" : "GameCube") + ")");
+        layer_ = std::move(wia);
+    } else if (!std::memcmp(magic, "WBFS", 4)) {
+        container_ = Container::Wbfs;
+        layer_ = std::make_unique<WbfsLayer>(path);
+        declared = 1;
     } else {
         container_ = Container::Plain;
         layer_ = std::make_unique<PlainLayer>(path);
@@ -902,6 +1511,7 @@ NintendoDisc::NintendoDisc(const std::filesystem::path &path, const Options &opt
     if (layer_->size() < sizeof(header_)) fail("Disc header is truncated");
     layer_->read_checked(0, header_, sizeof(header_));
     if (!std::memcmp(header_ + 0x200, "NKIT", 4)) {
+        if (wii_header(header_)) fail("Wii NKit images are not supported by this reader");
         if (container_ == Container::GameCubeCiso)
             fail("NKit inside a GameCube CISO has no recorded compact size");
         auto restored = std::make_unique<NkitLayer>(std::move(layer_));
@@ -922,26 +1532,46 @@ NintendoDisc::NintendoDisc(const std::filesystem::path &path, const Options &opt
         layer_ = std::move(restored);
         layer_->read_checked(0, header_, sizeof(header_));
     }
-    if (!gamecube_header(header_)) {
-        if (wii_header(header_)) wii_unsupported();
-        if (!container_declares_gamecube) fail("Not a GameCube disc image");
-    }
+    if (gamecube_header(header_)) platform_ = Platform::GameCube;
+    else if (wii_header(header_)) platform_ = Platform::Wii;
+    else if (declared >= 0) platform_ = declared ? Platform::Wii : Platform::GameCube;
+    else fail("Not a GameCube or Wii disc image");
+    if (container_ == Container::Wbfs && platform_ != Platform::Wii) fail("WBFS image does not hold a Wii disc");
+    if (platform_ == Platform::Wii) open_wii();
 }
 
 NintendoDisc::~NintendoDisc() = default;
+
+void NintendoKey::set(const unsigned char key[16]) noexcept {
+    std::memcpy(bytes, key, 16);
+    present = true;
+}
+void NintendoKey::clear() noexcept {
+    wipe(bytes, sizeof(bytes));
+    present = false;
+}
+NintendoKeys::~NintendoKeys() { clear(); }
+void NintendoKeys::clear() noexcept {
+    for (NintendoKey &k : wii_common) k.clear();
+    wiiu_common.clear();
+    wiiu_disc.clear();
+}
 
 NintendoDisc::Container NintendoDisc::container() const { return container_; }
 bool NintendoDisc::nkit() const { return nkit_; }
 const char *NintendoDisc::container_name() const {
     switch (container_) {
-    case Container::Plain: return nkit_ ? "nkit-iso" : "gcm";
-    case Container::GameCubeCiso: return "gamecube-ciso";
+    case Container::Plain: return nkit_ ? "nkit-iso" : platform_ == Platform::Wii ? "wii-iso" : "gcm";
+    case Container::GameCubeCiso: return platform_ == Platform::Wii ? "wii-ciso" : "gamecube-ciso";
+    case Container::Wbfs: return "wbfs";
     case Container::Gcz: return nkit_ ? "nkit-gcz" : "gcz";
     case Container::Wia: return nkit_ ? "nkit-wia" : "wia";
     case Container::Rvz: return nkit_ ? "nkit-rvz" : "rvz";
     }
     return "unknown";
 }
+NintendoDisc::Platform NintendoDisc::platform() const { return platform_; }
+uint64_t NintendoDisc::absent_bytes() const { return layer_->absent_bytes(); }
 uint64_t NintendoDisc::size() const { return layer_->size(); }
 uint64_t NintendoDisc::source_size() const { return layer_->source_size(); }
 std::string NintendoDisc::game_id() const {
