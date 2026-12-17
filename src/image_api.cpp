@@ -15,6 +15,10 @@ recomp_image_handle* recomp_image_open(const char* path) {
     } catch (...) { return nullptr; }
 }
 recomp_image_handle* recomp_image_open_ex(const char* path, char* error, size_t capacity) {
+    return recomp_image_open_cached(path, nullptr, error, capacity);
+}
+recomp_image_handle* recomp_image_open_cached(const char* path, const char* cache_dir,
+                                              char* error, size_t capacity) {
     auto report = [&](const char* text) {
         if (!error || !capacity) return;
         const size_t length = std::min(std::strlen(text), capacity - 1);
@@ -24,6 +28,7 @@ recomp_image_handle* recomp_image_open_ex(const char* path, char* error, size_t 
     if (!path) { report("No image path"); return nullptr; }
     try {
         auto value = std::make_unique<recomp_image_handle>();
+        if (cache_dir) value->reader.SetVerificationCache(cache_dir);
         if (!value->reader.Open(path)) {
             const std::string& reason = value->reader.GetOpenError();
             report(reason.empty() ? "Cannot open image" : reason.c_str());

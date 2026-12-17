@@ -114,6 +114,13 @@ public:
      */
     bool Open(const std::string& filename);
 
+    /**
+     * Writable directory where a verified NKit restore is recorded so later
+     * opens of the unchanged file skip the full CRC32 pass (see
+     * NintendoDisc::Options). Applies to subsequent Open() calls.
+     */
+    void SetVerificationCache(const std::string& directory) { verification_cache_ = directory; }
+
     /** Reason the last Open() failed, empty after a successful Open(). */
     const std::string& GetOpenError() const { return open_error_; }
 
@@ -295,6 +302,7 @@ private:
     std::unique_ptr<CompressedIso> cso_; // present only for a CISO/ZISO image
     std::unique_ptr<NintendoDisc> nintendo_; // present only for a GameCube disc
     std::string open_error_;
+    std::string verification_cache_;
     std::unordered_map<uint32_t, std::array<uint8_t, 12>> subq_replacements_;
 };
 

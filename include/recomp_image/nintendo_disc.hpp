@@ -40,15 +40,24 @@ private:
 // (Dolphin zlib blocks), WIA and RVZ (none/purge/bzip2/LZMA/LZMA2/Zstandard,
 // RVZ junk packing). A legacy NKit v1 image (plain or inside GCZ/WIA/RVZ) is
 // presented as its restored original disc: removed padding is regenerated,
-// the FST and DOL offsets are restored, and the restored size and CRC32 are
-// checked against the NKit header before the constructor returns.
+// the FST and DOL offsets are restored, and the CRC32 of the complete restored
+// image is checked against the NKit header before the constructor returns.
+// With Options::verification_cache set, a successful check is recorded there
+// (keyed by absolute path, size, modification time and recorded CRC32) and a
+// later open of the unchanged file trusts that record; any change re-verifies.
 // Offsets and sizes are logical disc bytes. One owner/thread per instance;
 // the source file is never written. Malformed input throws std::runtime_error.
 class NintendoDisc {
 public:
     enum class Container { Plain, GameCubeCiso, Gcz, Wia, Rvz };
     static constexpr uint64_t kGameCubeDiscSize = 1459978240;  // 0x57058000
+    struct Options {
+        // Writable directory for NKit verification stamps; empty = verify on
+        // every open. Never used for anything else.
+        std::filesystem::path verification_cache;
+    };
     explicit NintendoDisc(const std::filesystem::path &path);
+    NintendoDisc(const std::filesystem::path &path, const Options &options);
     ~NintendoDisc();
     NintendoDisc(const NintendoDisc &) = delete;
     NintendoDisc &operator=(const NintendoDisc &) = delete;
@@ -70,6 +79,8 @@ public:
     unsigned disc_number() const;
     unsigned disc_version() const;
     uint32_t nkit_crc32() const;          // recorded original CRC32; 0 when not NKit
+    // True when this open trusted a verification stamp instead of re-reading.
+    bool nkit_verified_by_stamp() const;
     // Container metadata: compression of WIA/RVZ (0 none, 1 purge, 2 bzip2,
     // 3 LZMA, 4 LZMA2, 5 Zstandard), and the container block/chunk size.
     unsigned compression() const;
@@ -85,6 +96,7 @@ private:
     Container container_ = Container::Plain;
     bool nkit_ = false;
     uint32_t nkit_crc_ = 0;
+    bool nkit_verified_by_stamp_ = false;
     unsigned char header_[0x440] = {};
 };
 

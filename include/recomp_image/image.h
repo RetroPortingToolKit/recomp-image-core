@@ -25,6 +25,11 @@ int recomp_image_read(recomp_image_handle* image, uint32_t lba,
 /* As recomp_image_open; on failure also writes a NUL-terminated reason
  * (truncated to capacity) when error is non-null and capacity is non-zero. */
 recomp_image_handle* recomp_image_open_ex(const char* path, char* error, size_t capacity);
+/* As recomp_image_open_ex; cache_dir (may be null) is a writable directory
+ * where a verified NKit restore is recorded so later opens of the unchanged
+ * file skip the full CRC32 pass. */
+recomp_image_handle* recomp_image_open_cached(const char* path, const char* cache_dir,
+                                              char* error, size_t capacity);
 /* Byte-addressed reads over the cooked 2048-byte user-data view. GameCube
  * discs and CISO/ZISO images report their exact logical size. */
 uint64_t recomp_image_byte_size(const recomp_image_handle* image);

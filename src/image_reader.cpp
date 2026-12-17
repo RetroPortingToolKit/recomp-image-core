@@ -214,7 +214,10 @@ bool ImageReader::Open(const std::string& filename) {
     if (NintendoDisc::probe(std::filesystem::u8path(filename))) {
         // GameCube disc (any container, NKit restored): one cooked data track.
         try {
-            nintendo_ = std::make_unique<NintendoDisc>(std::filesystem::u8path(filename));
+            NintendoDisc::Options options;
+            if (!verification_cache_.empty())
+                options.verification_cache = std::filesystem::u8path(verification_cache_);
+            nintendo_ = std::make_unique<NintendoDisc>(std::filesystem::u8path(filename), options);
         } catch (const std::exception& error) {
             open_error_ = error.what();
             return false;

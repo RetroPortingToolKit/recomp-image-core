@@ -18,6 +18,7 @@
 #endif
 #include <bzlib.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -702,6 +703,36 @@ static void nkit(const fs::path &root) {
                 if (all[i] != s.original[i]) { std::printf("  first NKit difference at 0x%zx\n", i); break; }
     }
     CHECK(std::string(disc.container_name()) == "nkit-iso");
+    // Verification stamps: first open verifies and records, the second trusts
+    // the record, and a changed file verifies again (and here fails).
+    const fs::path cache = root / "verify-cache";
+    fs::remove_all(cache);
+    NintendoDisc::Options options;
+    options.verification_cache = cache;
+    {
+        NintendoDisc first(root / "game.nkit.iso", options);
+        CHECK(!first.nkit_verified_by_stamp());
+        NintendoDisc second(root / "game.nkit.iso", options);
+        CHECK(second.nkit_verified_by_stamp());
+        CHECK(second.read(0, second.size()) == s.original);
+        NintendoDisc unstamped(root / "game.nkit.iso");
+        CHECK(!unstamped.nkit_verified_by_stamp());
+    }
+    {
+        Bytes changed = s.nkit;
+        changed[changed.size() - 8] ^= 0x40;  // inside c.bin
+        write_file(root / "game.nkit.iso", changed);
+        fs::last_write_time(root / "game.nkit.iso", fs::last_write_time(root / "game.nkit.iso") + std::chrono::seconds(5));
+        CHECK(error_of([&] { NintendoDisc d(root / "game.nkit.iso", options); }).find("does not match the original") != std::string::npos);
+        write_file(root / "game.nkit.iso", s.nkit);
+        fs::last_write_time(root / "game.nkit.iso", fs::last_write_time(root / "game.nkit.iso") + std::chrono::seconds(10));
+        NintendoDisc again(root / "game.nkit.iso", options);
+        CHECK(!again.nkit_verified_by_stamp());
+        recomp_image::ImageReader stamped;
+        stamped.SetVerificationCache(cache.string());
+        CHECK(stamped.Open((root / "game.nkit.iso").string()));
+        CHECK(stamped.GetNintendoDisc() && stamped.GetNintendoDisc()->nkit_verified_by_stamp());
+    }
     // NKit inside GCZ restores the same disc.
     write_file(root / "game.nkit.gcz", build_gcz(s.nkit, 0x8000, false));
     check_disc(root / "game.nkit.gcz", s.original, "nkit-gcz");

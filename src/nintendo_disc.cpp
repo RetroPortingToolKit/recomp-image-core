@@ -12,8 +12,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 namespace recomp_image {
 namespace {
@@ -583,7 +586,6 @@ struct NkitLayer final : Layer {
         inner->read_checked(0, head.data(), head.size());
         std::memset(head.data() + 0x200, 0, 0x20);
         build(fst, fst_size);
-        verify();
     }
 
     void emit(Kind kind, uint64_t length, uint64_t source_at = 0, unsigned char fill = 0) {
@@ -834,7 +836,64 @@ bool NintendoDisc::probe(const std::filesystem::path &path) noexcept {
     }
 }
 
-NintendoDisc::NintendoDisc(const std::filesystem::path &path) {
+namespace {
+// Verification stamp for a restored NKit image: one small text file per
+// image in the caller's cache directory, keyed by absolute path, file size,
+// modification time and the recorded CRC32. Any change re-verifies.
+std::string nkit_stamp_key(const std::filesystem::path &path, uint32_t crc, uint64_t restored) {
+    std::error_code error;
+    const std::filesystem::path absolute = std::filesystem::absolute(path, error);
+    const uintmax_t size = std::filesystem::file_size(path, error);
+    if (error) return {};
+    const auto mtime = std::filesystem::last_write_time(path, error);
+    if (error) return {};
+    std::ostringstream key;
+    key << "recomp-image-nkit-verified-v1\n"
+        << (absolute.empty() ? path : absolute).generic_u8string() << "\n"
+        << size << "\n" << mtime.time_since_epoch().count() << "\n";
+    char tail[32];
+    std::snprintf(tail, sizeof(tail), "%08X\n%llu\n", unsigned(crc), static_cast<unsigned long long>(restored));
+    key << tail;
+    return key.str();
+}
+
+std::filesystem::path nkit_stamp_path(const std::filesystem::path &cache, const std::string &key) {
+    unsigned char digest[20];
+    nintendo_sha1(reinterpret_cast<const unsigned char *>(key.data()), key.size(), digest);
+    char name[64] = "nkit-";
+    for (int i = 0; i < 20; ++i) std::snprintf(name + 5 + 2 * i, 3, "%02x", digest[i]);
+    return cache / (std::string(name) + ".verified");
+}
+
+bool nkit_stamp_matches(const std::filesystem::path &stamp, const std::string &key) {
+    std::ifstream in(stamp, std::ios::binary);
+    if (!in) return false;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return text == key;
+}
+
+void nkit_stamp_write(const std::filesystem::path &cache, const std::filesystem::path &stamp,
+                      const std::string &key) {
+    // Best effort: a stamp that cannot be written only means the next open
+    // verifies again.
+    std::error_code error;
+    std::filesystem::create_directories(cache, error);
+    std::filesystem::path partial = stamp;
+    partial += ".partial";
+    {
+        std::ofstream out(partial, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out << key;
+        if (!out) return;
+    }
+    std::filesystem::rename(partial, stamp, error);
+    if (error) std::filesystem::remove(partial, error);
+}
+} // namespace
+
+NintendoDisc::NintendoDisc(const std::filesystem::path &path) : NintendoDisc(path, Options{}) {}
+
+NintendoDisc::NintendoDisc(const std::filesystem::path &path, const Options &options) {
     unsigned char magic[8] = {};
     {
         ByteSource source(path);
@@ -863,9 +922,20 @@ NintendoDisc::NintendoDisc(const std::filesystem::path &path) {
     if (!std::memcmp(header_ + 0x200, "NKIT", 4)) {
         if (container_ == Container::GameCubeCiso)
             fail("NKit inside a GameCube CISO has no recorded compact size");
-        layer_ = std::make_unique<NkitLayer>(std::move(layer_));
+        auto restored = std::make_unique<NkitLayer>(std::move(layer_));
         nkit_ = true;
-        nkit_crc_ = static_cast<NkitLayer *>(layer_.get())->crc;
+        nkit_crc_ = restored->crc;
+        const std::string key = options.verification_cache.empty()
+            ? std::string() : nkit_stamp_key(path, restored->crc, restored->logical);
+        const std::filesystem::path stamp = key.empty()
+            ? std::filesystem::path() : nkit_stamp_path(options.verification_cache, key);
+        if (!key.empty() && nkit_stamp_matches(stamp, key)) {
+            nkit_verified_by_stamp_ = true;
+        } else {
+            restored->verify();
+            if (!key.empty()) nkit_stamp_write(options.verification_cache, stamp, key);
+        }
+        layer_ = std::move(restored);
         layer_->read_checked(0, header_, sizeof(header_));
     }
     if (!gamecube_header(header_)) {
@@ -897,6 +967,7 @@ std::string NintendoDisc::game_id() const {
 unsigned NintendoDisc::disc_number() const { return header_[6]; }
 unsigned NintendoDisc::disc_version() const { return header_[7]; }
 uint32_t NintendoDisc::nkit_crc32() const { return nkit_crc_; }
+bool NintendoDisc::nkit_verified_by_stamp() const { return nkit_verified_by_stamp_; }
 unsigned NintendoDisc::compression() const { return layer_->compression(); }
 uint32_t NintendoDisc::block_size() const { return layer_->block_size(); }
 
