@@ -35,6 +35,15 @@ recomp_image_handle* recomp_image_open_cached(const char* path, const char* cach
 uint64_t recomp_image_byte_size(const recomp_image_handle* image);
 int recomp_image_read_bytes(recomp_image_handle* image, uint64_t offset,
                             uint8_t* bytes, size_t count);
+/* NKit restores (see NintendoDisc): opening does not read the whole disc.
+ * recomp_image_verify streams the restored disc and checks the CRC32 NKit
+ * recorded; returns 1 when verified or nothing needs verifying, 0 on failure
+ * (with a reason when error is non-null). A complete sequential pass of
+ * recomp_image_read_bytes/recomp_image_read also verifies; after a mismatch
+ * reads fail. recomp_image_restore_verified reports whether the check has
+ * passed (1 for images that need none). */
+int recomp_image_verify(recomp_image_handle* image, char* error, size_t capacity);
+int recomp_image_restore_verified(const recomp_image_handle* image);
 /* Static container name (bin, iso, chd, ciso, ziso, gcm, gamecube-ciso, gcz,
  * wia, rvz, nkit-iso, nkit-gcz, nkit-wia, nkit-rvz); "" for a null handle. */
 const char* recomp_image_container(const recomp_image_handle* image);

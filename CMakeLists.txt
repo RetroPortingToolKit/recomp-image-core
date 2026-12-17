@@ -21,14 +21,15 @@ if(NOT TARGET chdr-static)
   FetchContent_MakeAvailable(recomp_image_chdr)
  endif()
 endif()
-# libbzip2 for WIA/RVZ bzip2 groups (bzip2 licence, BSD-style), pinned by hash.
+# libbzip2 for WIA/RVZ bzip2 groups (bzip2 licence, BSD-style): in-tree
+# upstream source archive, hash-checked, so configuration stays offline.
 set(RECOMP_IMAGE_BZIP2_SOURCE_DIR "" CACHE PATH "bzip2 1.0.8 source override")
 if(NOT TARGET recomp_image_bzip2)
  if(RECOMP_IMAGE_BZIP2_SOURCE_DIR)
   set(recomp_image_bzip2_dir "${RECOMP_IMAGE_BZIP2_SOURCE_DIR}")
  else()
   FetchContent_Declare(recomp_image_bzip2_src
-    URL "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz"
+    URL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bzip2-1.0.8.tar.gz"
     URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
   FetchContent_MakeAvailable(recomp_image_bzip2_src)

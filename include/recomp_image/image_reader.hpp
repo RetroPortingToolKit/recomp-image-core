@@ -136,6 +136,12 @@ public:
      *  or NintendoDisc::container_name() for a GameCube disc; "" when closed. */
     const char* GetContainerName() const;
 
+    /**
+     * Check a mounted NKit restore against its recorded CRC32 (streams the
+     * disc); throws std::runtime_error on mismatch. No-op for other images.
+     */
+    void VerifyRestore();
+
     /** The mounted GameCube disc, or nullptr for other images. */
     const NintendoDisc* GetNintendoDisc() const { return nintendo_.get(); }
 

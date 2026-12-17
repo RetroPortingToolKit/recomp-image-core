@@ -89,8 +89,9 @@ int main(int argc, char **argv) {
     sha.finish(digest);
     const double open_ms = std::chrono::duration<double, std::milli>(opened - started).count();
     const double hash_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opened).count();
-    std::printf("container=%s size=%" PRIu64 " crc32=%08x sha1=%s open_ms=%.0f hash_ms=%.0f\n",
-                recomp_image_container(image), size, unsigned(crc), digest, open_ms, hash_ms);
+    std::printf("container=%s size=%" PRIu64 " crc32=%08x sha1=%s open_ms=%.0f hash_ms=%.0f verified=%d\n",
+                recomp_image_container(image), size, unsigned(crc), digest, open_ms, hash_ms,
+                recomp_image_restore_verified(image));
     recomp_image_close(image);
     return 0;
 }

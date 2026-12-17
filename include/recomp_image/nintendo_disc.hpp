@@ -39,12 +39,21 @@ private:
 // never by file name: plain GCM/ISO, GameCube CISO (sparse block map), GCZ
 // (Dolphin zlib blocks), WIA and RVZ (none/purge/bzip2/LZMA/LZMA2/Zstandard,
 // RVZ junk packing). A legacy NKit v1 image (plain or inside GCZ/WIA/RVZ) is
-// presented as its restored original disc: removed padding is regenerated,
-// the FST and DOL offsets are restored, and the CRC32 of the complete restored
-// image is checked against the NKit header before the constructor returns.
-// With Options::verification_cache set, a successful check is recorded there
-// (keyed by absolute path, size, modification time and recorded CRC32) and a
-// later open of the unchanged file trusts that record; any change re-verifies.
+// presented as its restored original disc: removed padding is regenerated and
+// the FST and DOL offsets are restored.
+//
+// NKit verification contract. Opening parses only the NKit header and layout,
+// so header reads are immediate. The restored image is checked against the
+// CRC32 NKit recorded from the original disc either (a) by verify_restore(),
+// which streams the whole disc, or (b) automatically when the caller reads the
+// whole disc in one sequential pass (re-reads allowed, no forward jumps): the
+// read that completes the pass throws if the CRC32 differs. After a mismatch
+// every read throws. With Options::verification_cache set, a successful check
+// is recorded there, keyed by absolute path, file size, modification time and
+// recorded CRC32; a later open of the unchanged file starts verified, and any
+// change verifies again. restore_verified() reports the state; callers must
+// not treat bytes of an unverified restore as final (call verify_restore() or
+// finish the sequential pass first).
 // Offsets and sizes are logical disc bytes. One owner/thread per instance;
 // the source file is never written. Malformed input throws std::runtime_error.
 class NintendoDisc {
@@ -81,6 +90,11 @@ public:
     uint32_t nkit_crc32() const;          // recorded original CRC32; 0 when not NKit
     // True when this open trusted a verification stamp instead of re-reading.
     bool nkit_verified_by_stamp() const;
+    // Streams the restored disc and checks its CRC32; throws on mismatch. No-op
+    // when already verified or not an NKit image.
+    void verify_restore();
+    // True unless this is an NKit restore whose CRC32 has not been checked yet.
+    bool restore_verified() const;
     // Container metadata: compression of WIA/RVZ (0 none, 1 purge, 2 bzip2,
     // 3 LZMA, 4 LZMA2, 5 Zstandard), and the container block/chunk size.
     unsigned compression() const;
@@ -88,7 +102,8 @@ public:
     void read_into(uint64_t at, void *destination, uint64_t bytes);
     std::vector<unsigned char> read(uint64_t at, uint64_t bytes,
                                     uint64_t budget = 256u * 1024 * 1024);
-    // CRC32 (IEEE) of the complete logical disc; reads every byte.
+    // CRC32 (IEEE) of the complete logical disc; reads every byte (and so also
+    // verifies a pending NKit restore).
     uint32_t crc32();
     struct Layer;
 private:
@@ -97,6 +112,14 @@ private:
     bool nkit_ = false;
     uint32_t nkit_crc_ = 0;
     bool nkit_verified_by_stamp_ = false;
+    enum class Verification { NotNeeded, Pending, Verified, Failed };
+    void finish_verification(uint32_t value);
+    Verification verification_ = Verification::NotNeeded;
+    bool sequential_ = true;
+    uint64_t sequential_at_ = 0;
+    uint32_t sequential_crc_ = 0;
+    std::string failure_, stamp_key_;
+    std::filesystem::path stamp_cache_, stamp_path_;
     unsigned char header_[0x440] = {};
 };
 

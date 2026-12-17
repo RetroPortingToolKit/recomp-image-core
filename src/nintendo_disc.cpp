@@ -752,24 +752,6 @@ struct NkitLayer final : Layer {
         }
     }
 
-    void verify() {
-        std::vector<unsigned char> buffer(4u * 1024 * 1024);
-        uint32_t value = 0;
-        for (uint64_t at = 0; at < logical;) {
-            const uint64_t take = std::min<uint64_t>(buffer.size(), logical - at);
-            read(at, buffer.data(), take);
-            value = nintendo_crc32(value, buffer.data(), size_t(take));
-            at += take;
-        }
-        if (value != crc) {
-            char message[128];
-            std::snprintf(message, sizeof(message),
-                          "NKit restore does not match the original disc (CRC32 %08X, recorded %08X)",
-                          unsigned(value), unsigned(crc));
-            fail(message);
-        }
-    }
-
     uint64_t size() const override { return logical; }
     uint64_t source_size() const override { return inner->source_size(); }
     unsigned compression() const override { return inner->compression(); }
@@ -925,15 +907,17 @@ NintendoDisc::NintendoDisc(const std::filesystem::path &path, const Options &opt
         auto restored = std::make_unique<NkitLayer>(std::move(layer_));
         nkit_ = true;
         nkit_crc_ = restored->crc;
-        const std::string key = options.verification_cache.empty()
-            ? std::string() : nkit_stamp_key(path, restored->crc, restored->logical);
-        const std::filesystem::path stamp = key.empty()
-            ? std::filesystem::path() : nkit_stamp_path(options.verification_cache, key);
-        if (!key.empty() && nkit_stamp_matches(stamp, key)) {
-            nkit_verified_by_stamp_ = true;
-        } else {
-            restored->verify();
-            if (!key.empty()) nkit_stamp_write(options.verification_cache, stamp, key);
+        verification_ = Verification::Pending;
+        if (!options.verification_cache.empty()) {
+            stamp_key_ = nkit_stamp_key(path, restored->crc, restored->logical);
+            if (!stamp_key_.empty()) {
+                stamp_cache_ = options.verification_cache;
+                stamp_path_ = nkit_stamp_path(stamp_cache_, stamp_key_);
+                if (nkit_stamp_matches(stamp_path_, stamp_key_)) {
+                    verification_ = Verification::Verified;
+                    nkit_verified_by_stamp_ = true;
+                }
+            }
         }
         layer_ = std::move(restored);
         layer_->read_checked(0, header_, sizeof(header_));
@@ -972,7 +956,20 @@ unsigned NintendoDisc::compression() const { return layer_->compression(); }
 uint32_t NintendoDisc::block_size() const { return layer_->block_size(); }
 
 void NintendoDisc::read_into(uint64_t at, void *destination, uint64_t bytes) {
-    layer_->read_checked(at, static_cast<unsigned char *>(destination), bytes);
+    if (verification_ == Verification::Failed) fail(failure_);
+    auto *out = static_cast<unsigned char *>(destination);
+    layer_->read_checked(at, out, bytes);
+    if (verification_ != Verification::Pending || !sequential_) return;
+    // One sequential pass over the whole disc verifies it as a side effect.
+    // Re-reads of bytes already covered are allowed; a forward jump ends the
+    // pass (verify_restore() still works).
+    const uint64_t end = at + bytes;
+    if (end <= sequential_at_) return;
+    if (at > sequential_at_) { sequential_ = false; return; }
+    const uint64_t skip = sequential_at_ - at;
+    sequential_crc_ = nintendo_crc32(sequential_crc_, out + skip, size_t(end - sequential_at_));
+    sequential_at_ = end;
+    if (sequential_at_ == size()) finish_verification(sequential_crc_);
 }
 
 std::vector<unsigned char> NintendoDisc::read(uint64_t at, uint64_t bytes, uint64_t budget) {
@@ -982,6 +979,36 @@ std::vector<unsigned char> NintendoDisc::read(uint64_t at, uint64_t bytes, uint6
     read_into(at, out.data(), bytes);
     return out;
 }
+
+void NintendoDisc::finish_verification(uint32_t value) {
+    if (value != nkit_crc_) {
+        verification_ = Verification::Failed;
+        char message[128];
+        std::snprintf(message, sizeof(message),
+                      "NKit restore does not match the original disc (CRC32 %08X, recorded %08X)",
+                      unsigned(value), unsigned(nkit_crc_));
+        failure_ = message;
+        fail(failure_);
+    }
+    verification_ = Verification::Verified;
+    if (!stamp_key_.empty()) nkit_stamp_write(stamp_cache_, stamp_path_, stamp_key_);
+}
+
+void NintendoDisc::verify_restore() {
+    if (verification_ == Verification::Failed) fail(failure_);
+    if (verification_ != Verification::Pending) return;
+    std::vector<unsigned char> buffer(4u * 1024 * 1024);
+    uint32_t value = 0;
+    for (uint64_t at = 0; at < size();) {
+        const uint64_t take = std::min<uint64_t>(buffer.size(), size() - at);
+        layer_->read_checked(at, buffer.data(), take);
+        value = nintendo_crc32(value, buffer.data(), size_t(take));
+        at += take;
+    }
+    finish_verification(value);
+}
+
+bool NintendoDisc::restore_verified() const { return verification_ != Verification::Pending; }
 
 uint32_t NintendoDisc::crc32() {
     std::vector<unsigned char> buffer(4u * 1024 * 1024);

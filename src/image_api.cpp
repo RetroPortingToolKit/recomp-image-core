@@ -1,5 +1,6 @@
 #include "recomp_image/image.h"
 #include "recomp_image/image_reader.hpp"
+#include "recomp_image/nintendo_disc.hpp"
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -49,6 +50,30 @@ uint64_t recomp_image_byte_size(const recomp_image_handle* image) {
 }
 int recomp_image_read_bytes(recomp_image_handle* image, uint64_t offset, uint8_t* bytes, size_t count) {
     try { return image && image->reader.ReadBytes(offset, bytes, count); } catch (...) { return 0; }
+}
+int recomp_image_verify(recomp_image_handle* image, char* error, size_t capacity) {
+    auto report = [&](const char* text) {
+        if (!error || !capacity) return;
+        const size_t length = std::min(std::strlen(text), capacity - 1);
+        std::memcpy(error, text, length);
+        error[length] = 0;
+    };
+    if (!image) { report("No image"); return 0; }
+    try {
+        image->reader.VerifyRestore();
+        return 1;
+    } catch (const std::exception& failure) {
+        report(failure.what());
+        return 0;
+    } catch (...) {
+        report("Verification failed");
+        return 0;
+    }
+}
+int recomp_image_restore_verified(const recomp_image_handle* image) {
+    if (!image) return 0;
+    const recomp_image::NintendoDisc* disc = image->reader.GetNintendoDisc();
+    return !disc || disc->restore_verified();
 }
 const char* recomp_image_container(const recomp_image_handle* image) {
     return image ? image->reader.GetContainerName() : "";

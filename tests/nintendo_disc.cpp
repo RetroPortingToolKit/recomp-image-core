@@ -691,43 +691,67 @@ static void gcz(const fs::path &root) {
 static void nkit(const fs::path &root) {
     Synth s = synthetic_nkit();
     write_file(root / "game.nkit.iso", s.nkit);
-    NintendoDisc disc(root / "game.nkit.iso");
-    CHECK(disc.nkit());
-    CHECK(disc.nkit_crc32() == crc_of(s.original));
-    CHECK(disc.size() == s.original.size());
-    if (disc.size() == s.original.size()) {
-        Bytes all = disc.read(0, disc.size());
+    {
+        NintendoDisc disc(root / "game.nkit.iso");
+        CHECK(disc.nkit());
+        CHECK(!disc.restore_verified());   // opening does not read the whole disc
+        CHECK(disc.nkit_crc32() == crc_of(s.original));
+        CHECK(disc.size() == s.original.size());
+        CHECK(disc.read(0, 0x440) == Bytes(s.original.begin(), s.original.begin() + 0x440));
+        CHECK(!disc.restore_verified());
+        // One sequential pass (overlapping the header read) verifies.
+        Bytes all;
+        for (uint64_t at = 0; at < disc.size(); at += 0x3000) {
+            Bytes part = disc.read(at, std::min<uint64_t>(0x3000, disc.size() - at));
+            append(all, part);
+        }
+        CHECK(disc.restore_verified());
         CHECK(all == s.original);
         if (all != s.original)
-            for (size_t i = 0; i < all.size(); ++i)
+            for (size_t i = 0; i < all.size() && i < s.original.size(); ++i)
                 if (all[i] != s.original[i]) { std::printf("  first NKit difference at 0x%zx\n", i); break; }
+        CHECK(std::string(disc.container_name()) == "nkit-iso");
     }
-    CHECK(std::string(disc.container_name()) == "nkit-iso");
-    // Verification stamps: first open verifies and records, the second trusts
-    // the record, and a changed file verifies again (and here fails).
+    {   // A forward jump ends the sequential pass; verify_restore() still checks.
+        NintendoDisc disc(root / "game.nkit.iso");
+        disc.read(0x80000, 0x100);
+        disc.read(0, 0x100);
+        CHECK(!disc.restore_verified());
+        disc.verify_restore();
+        CHECK(disc.restore_verified());
+    }
+    // Verification stamps: a verified restore is recorded, the next open of
+    // the unchanged file starts verified, and a changed file verifies again.
     const fs::path cache = root / "verify-cache";
     fs::remove_all(cache);
     NintendoDisc::Options options;
     options.verification_cache = cache;
     {
         NintendoDisc first(root / "game.nkit.iso", options);
-        CHECK(!first.nkit_verified_by_stamp());
+        CHECK(!first.nkit_verified_by_stamp() && !first.restore_verified());
+        NintendoDisc not_yet(root / "game.nkit.iso", options);
+        CHECK(!not_yet.restore_verified());  // nothing recorded before a check
+        first.verify_restore();
         NintendoDisc second(root / "game.nkit.iso", options);
-        CHECK(second.nkit_verified_by_stamp());
+        CHECK(second.nkit_verified_by_stamp() && second.restore_verified());
         CHECK(second.read(0, second.size()) == s.original);
         NintendoDisc unstamped(root / "game.nkit.iso");
-        CHECK(!unstamped.nkit_verified_by_stamp());
+        CHECK(!unstamped.nkit_verified_by_stamp() && !unstamped.restore_verified());
     }
     {
         Bytes changed = s.nkit;
         changed[changed.size() - 8] ^= 0x40;  // inside c.bin
         write_file(root / "game.nkit.iso", changed);
         fs::last_write_time(root / "game.nkit.iso", fs::last_write_time(root / "game.nkit.iso") + std::chrono::seconds(5));
-        CHECK(error_of([&] { NintendoDisc d(root / "game.nkit.iso", options); }).find("does not match the original") != std::string::npos);
+        NintendoDisc d(root / "game.nkit.iso", options);
+        CHECK(!d.restore_verified());
+        CHECK(error_of([&] { d.verify_restore(); }).find("does not match the original") != std::string::npos);
+        CHECK(error_of([&] { d.read(0, 16); }).find("does not match the original") != std::string::npos);
         write_file(root / "game.nkit.iso", s.nkit);
         fs::last_write_time(root / "game.nkit.iso", fs::last_write_time(root / "game.nkit.iso") + std::chrono::seconds(10));
         NintendoDisc again(root / "game.nkit.iso", options);
         CHECK(!again.nkit_verified_by_stamp());
+        CHECK(again.crc32() == crc_of(s.original));  // a full read also verifies
         recomp_image::ImageReader stamped;
         stamped.SetVerificationCache(cache.string());
         CHECK(stamped.Open((root / "game.nkit.iso").string()));
@@ -736,11 +760,18 @@ static void nkit(const fs::path &root) {
     // NKit inside GCZ restores the same disc.
     write_file(root / "game.nkit.gcz", build_gcz(s.nkit, 0x8000, false));
     check_disc(root / "game.nkit.gcz", s.original, "nkit-gcz");
-    // A wrong recorded CRC32 or an unknown version fails loudly.
+    // A wrong recorded CRC32 fails at the end of a sequential pass and in
+    // verify_restore(); an unknown version or broken layout fails at open.
     Bytes bad = s.nkit;
     bad[0x20B] ^= 1;
     write_file(root / "badcrc.nkit.iso", bad);
-    CHECK(error_of([&] { NintendoDisc d(root / "badcrc.nkit.iso"); }).find("does not match the original") != std::string::npos);
+    {
+        NintendoDisc d(root / "badcrc.nkit.iso");
+        CHECK(error_of([&] { d.verify_restore(); }).find("does not match the original") != std::string::npos);
+        NintendoDisc e(root / "badcrc.nkit.iso");
+        CHECK(error_of([&] { e.read(0, e.size()); }).find("does not match the original") != std::string::npos);
+        CHECK(throws([&] { e.read(0, 1); }));
+    }
     bad = s.nkit;
     bad[0x207] = '2';
     write_file(root / "v2.nkit.iso", bad);
@@ -748,7 +779,7 @@ static void nkit(const fs::path &root) {
     bad = s.nkit;
     bad[bad.size() - 2] ^= 0x40;  // shorten the final padding record
     write_file(root / "badgap.nkit.iso", bad);
-    CHECK(throws([&] { NintendoDisc d(root / "badgap.nkit.iso"); }));
+    CHECK(throws([&] { NintendoDisc d(root / "badgap.nkit.iso"); d.verify_restore(); }));
 }
 
 // ---- ImageReader / C API ---------------------------------------------------
@@ -787,8 +818,18 @@ static void reader(const fs::path &root) {
         CHECK(std::equal(user, user + 2048, disc.begin() + 5 * 2048));
         recomp_image_close(h);
     }
-    CHECK(!recomp_image_open_ex((root / "badcrc.nkit.iso").string().c_str(), error, sizeof(error)));
+    recomp_image_handle *nk = recomp_image_open_ex((root / "badcrc.nkit.iso").string().c_str(), error, sizeof(error));
+    CHECK(nk != nullptr);
+    CHECK(nk && !recomp_image_restore_verified(nk));
+    CHECK(nk && !recomp_image_verify(nk, error, sizeof(error)));
     CHECK(std::string(error).find("does not match the original") != std::string::npos);
+    recomp_image_close(nk);
+    nk = recomp_image_open_ex((root / "game.nkit.iso").string().c_str(), error, sizeof(error));
+    CHECK(nk && recomp_image_verify(nk, error, sizeof(error)) && recomp_image_restore_verified(nk));
+    recomp_image_close(nk);
+    CHECK(!recomp_image_open_ex((root / "v2.nkit.iso").string().c_str(), error, sizeof(error)));
+    CHECK(std::string(error).find("version") != std::string::npos);
+    CHECK(recomp_image_verify(nullptr, error, sizeof(error)) == 0);
     CHECK(!recomp_image_open_ex(nullptr, error, sizeof(error)));
     CHECK(std::string(recomp_image_container(nullptr)).empty());
     CHECK(recomp_image_byte_size(nullptr) == 0);

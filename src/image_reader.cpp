@@ -816,6 +816,10 @@ bool ImageReader::ReadRawSector(uint32_t lba, uint8_t* buffer) {
     return success;
 }
 
+void ImageReader::VerifyRestore() {
+    if (nintendo_) nintendo_->verify_restore();
+}
+
 uint64_t ImageReader::GetByteSize() {
     if (!is_open_) return 0;
     if (nintendo_) return nintendo_->size();
