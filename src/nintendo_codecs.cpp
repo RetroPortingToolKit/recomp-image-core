@@ -111,55 +111,72 @@ size_t nintendo_decode_zlib(const unsigned char *in, size_t in_size, unsigned ch
     return produced;
 }
 
-void nintendo_decode_bzip2(const unsigned char *in, size_t in_size, unsigned char *out, size_t size) {
-    if (in_size > 0xFFFFFFFFu || size > 0xFFFFFFFFu) fail("bzip2 block exceeds its resource bound");
-    // One extra byte detects a stream that decodes past the expected size.
-    std::unique_ptr<char[]> scratch(new char[size + 1]);
-    unsigned int produced = static_cast<unsigned int>(size + 1);
+size_t nintendo_decode_bzip2_upto(const unsigned char *in, size_t in_size, unsigned char *out, size_t capacity) {
+    if (in_size > 0xFFFFFFFFu || capacity > 0xFFFFFFFFu) fail("bzip2 block exceeds its resource bound");
+    // BZ_OUTBUFF_FULL reports a stream that decodes past the capacity.
+    unsigned int produced = static_cast<unsigned int>(capacity);
     const int status = BZ2_bzBuffToBuffDecompress(
-        scratch.get(), &produced, reinterpret_cast<char *>(const_cast<unsigned char *>(in)),
+        reinterpret_cast<char *>(out), &produced, reinterpret_cast<char *>(const_cast<unsigned char *>(in)),
         static_cast<unsigned int>(in_size), 0, 0);
+    if (status == BZ_OUTBUFF_FULL) fail("bzip2 block decodes past its logical size");
     if (status != BZ_OK) fail(status == BZ_UNEXPECTED_EOF ? "bzip2 block is truncated" : "bzip2 block is corrupt");
-    if (produced != size) fail("bzip2 block does not decode to its logical size");
-    std::memcpy(out, scratch.get(), size);
+    return produced;
 }
 
-void nintendo_decode_zstd(const unsigned char *in, size_t in_size, unsigned char *out, size_t size) {
+void nintendo_decode_bzip2(const unsigned char *in, size_t in_size, unsigned char *out, size_t size) {
+    if (nintendo_decode_bzip2_upto(in, in_size, out, size) != size)
+        fail("bzip2 block does not decode to its logical size");
+}
+
+size_t nintendo_decode_zstd_upto(const unsigned char *in, size_t in_size, unsigned char *out, size_t capacity) {
     struct Context {
         ZSTD_DCtx *ctx = ZSTD_createDCtx();
         ~Context() { ZSTD_freeDCtx(ctx); }
     };
     thread_local Context context;
     if (!context.ctx) fail("Zstandard decoder is unavailable");
-    std::unique_ptr<unsigned char[]> scratch(new unsigned char[size + 1]);
-    const size_t produced = ZSTD_decompressDCtx(context.ctx, scratch.get(), size + 1, in, in_size);
-    if (ZSTD_isError(produced)) fail("Zstandard block is corrupt");
-    if (produced != size) fail("Zstandard block does not decode to its logical size");
-    std::memcpy(out, scratch.get(), size);
+    const size_t produced = ZSTD_decompressDCtx(context.ctx, out, capacity, in, in_size);
+    if (ZSTD_isError(produced)) {
+        if (ZSTD_getErrorCode(produced) == ZSTD_error_dstSize_tooSmall)
+            fail("Zstandard block decodes past its logical size");
+        fail("Zstandard block is corrupt");
+    }
+    return produced;
+}
+
+void nintendo_decode_zstd(const unsigned char *in, size_t in_size, unsigned char *out, size_t size) {
+    if (nintendo_decode_zstd_upto(in, in_size, out, size) != size)
+        fail("Zstandard block does not decode to its logical size");
 }
 
 // LZMA1 raw stream with 7-Zip SDK properties; the output buffer is the
 // dictionary, so no separate window is allocated.
-void nintendo_decode_lzma(const unsigned char *props, size_t props_size, const unsigned char *in,
-                          size_t in_size, unsigned char *out, size_t size) {
+size_t nintendo_decode_lzma_upto(const unsigned char *props, size_t props_size, const unsigned char *in,
+                                 size_t in_size, unsigned char *out, size_t capacity) {
     if (props_size != LZMA_PROPS_SIZE) fail("LZMA properties are invalid");
     LzmaState state;
     if (LzmaDec_AllocateProbs(&state.dec, props, LZMA_PROPS_SIZE, &kLzmaAlloc) != SZ_OK)
         fail("LZMA properties are unsupported");
     state.dec.dic = out;
-    state.dec.dicBufSize = size;
+    state.dec.dicBufSize = capacity;
     state.dec.dicPos = 0;
     LzmaDec_Init(&state.dec);
     SizeT consumed = in_size;
     ELzmaStatus status = LZMA_STATUS_NOT_SPECIFIED;
-    if (LzmaDec_DecodeToDic(&state.dec, size, in, &consumed, LZMA_FINISH_ANY, &status) != SZ_OK)
+    if (LzmaDec_DecodeToDic(&state.dec, capacity, in, &consumed, LZMA_FINISH_ANY, &status) != SZ_OK)
         fail("LZMA block is corrupt");
-    if (state.dec.dicPos != size) fail("LZMA block is shorter than its logical size");
+    return state.dec.dicPos;
+}
+
+void nintendo_decode_lzma(const unsigned char *props, size_t props_size, const unsigned char *in,
+                          size_t in_size, unsigned char *out, size_t size) {
+    if (nintendo_decode_lzma_upto(props, props_size, in, in_size, out, size) != size)
+        fail("LZMA block is shorter than its logical size");
 }
 
 // LZMA2 = LZMA chunks with explicit sizes, property and reset control.
-void nintendo_decode_lzma2(unsigned char dictionary_prop, const unsigned char *in, size_t in_size,
-                           unsigned char *out, size_t size) {
+size_t nintendo_decode_lzma2_upto(unsigned char dictionary_prop, const unsigned char *in, size_t in_size,
+                                  unsigned char *out, size_t size) {
     if (dictionary_prop > 40) fail("LZMA2 dictionary property is invalid");
     const uint32_t dictionary = dictionary_prop == 40 ? 0xFFFFFFFFu
         : (uint32_t(2) | (dictionary_prop & 1u)) << (dictionary_prop / 2 + 11);
@@ -227,7 +244,13 @@ void nintendo_decode_lzma2(unsigned char dictionary_prop, const unsigned char *i
             fail("LZMA2 chunk is corrupt");
         pos += packed;
     }
-    if (state.dec.dicPos != size) fail("LZMA2 block is shorter than its logical size");
+    return state.dec.dicPos;
+}
+
+void nintendo_decode_lzma2(unsigned char dictionary_prop, const unsigned char *in, size_t in_size,
+                           unsigned char *out, size_t size) {
+    if (nintendo_decode_lzma2_upto(dictionary_prop, in, in_size, out, size) != size)
+        fail("LZMA2 block is shorter than its logical size");
 }
 
 } // namespace recomp_image

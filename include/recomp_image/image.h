@@ -44,9 +44,46 @@ int recomp_image_read_bytes(recomp_image_handle* image, uint64_t offset,
  * passed (1 for images that need none). */
 int recomp_image_verify(recomp_image_handle* image, char* error, size_t capacity);
 int recomp_image_restore_verified(const recomp_image_handle* image);
-/* Static container name (bin, iso, chd, ciso, ziso, gcm, gamecube-ciso, gcz,
- * wia, rvz, nkit-iso, nkit-gcz, nkit-wia, nkit-rvz); "" for a null handle. */
+/* Static container name (bin, iso, chd, ciso, ziso, gcm, wii-iso,
+ * gamecube-ciso, wii-ciso, gcz, wia, rvz, wbfs, nkit-iso, nkit-gcz, nkit-wia,
+ * nkit-rvz, wud, wux); "" for a null handle. */
 const char* recomp_image_container(const recomp_image_handle* image);
+/* "gamecube", "wii" or "wiiu" for a mounted Nintendo disc, otherwise "". */
+const char* recomp_image_platform(const recomp_image_handle* image);
+
+/* Runtime console keys (see NintendoKeys in nintendo_disc.hpp). The engine or
+ * player hands keys in; the core keeps them only in this handle's disc
+ * objects, uses them only to decrypt, never stores, logs or writes them, and
+ * wipes them on close. Container-level byte reads never need keys. index is
+ * the Wii ticket common-key index (0 retail, 1 Korean, 2 vWii) for
+ * RECOMP_IMAGE_KEY_WII_COMMON and must be 0 otherwise. Returns 1 on success. */
+typedef enum recomp_image_key_kind {
+    RECOMP_IMAGE_KEY_WII_COMMON = 0,
+    RECOMP_IMAGE_KEY_WIIU_COMMON = 1,
+    RECOMP_IMAGE_KEY_WIIU_DISC = 2
+} recomp_image_key_kind;
+int recomp_image_supply_key(recomp_image_handle* image, recomp_image_key_kind kind,
+                            unsigned index, const uint8_t key[16]);
+
+/* Wii partitions: decrypted user data (0x7C00 bytes per cluster). Reads
+ * return 1 on success; on failure 0 with a reason (e.g. the key that must be
+ * supplied) when error is non-null. title_id receives 16 hex digits + NUL. */
+int recomp_image_wii_partition_count(const recomp_image_handle* image);
+int recomp_image_wii_partition_info(const recomp_image_handle* image, int index, uint32_t* type,
+                                    uint64_t* user_size, char title_id[17], int* decryptable);
+int recomp_image_wii_partition_read(recomp_image_handle* image, int index, uint64_t offset,
+                                    uint8_t* bytes, size_t count, char* error, size_t capacity);
+
+/* Wii U decrypted view: partitions and their FST files. Count functions
+ * return -1 on failure (reason in error, e.g. the missing disc key). */
+int recomp_image_wiiu_partition_count(recomp_image_handle* image, char* error, size_t capacity);
+int recomp_image_wiiu_partition_name(recomp_image_handle* image, int index, char* name,
+                                     size_t capacity, int* decryptable);
+int recomp_image_wiiu_file_count(recomp_image_handle* image, int partition, char* error, size_t capacity);
+int recomp_image_wiiu_file_info(recomp_image_handle* image, int partition, int file, char* path,
+                                size_t capacity, uint64_t* size);
+int recomp_image_wiiu_file_read(recomp_image_handle* image, int partition, int file, uint64_t offset,
+                                uint8_t* bytes, size_t count, char* error, size_t capacity);
 /* Explicit full-image computation; see README for canonical identity-v1.
  * Success writes 32 bytes. Failure leaves output unchanged. */
 int recomp_image_identity(recomp_image_handle* image, uint8_t out[32]);

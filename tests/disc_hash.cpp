@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Matthew Stanley
 // Hashes the complete logical image that recomp_image_open presents:
-//   recomp_image_disc_hash <image> [verification-cache-dir] [--verify]
+//   recomp_image_disc_hash <image> [verification-cache-dir] [--verify] [--partitions]
 // --verify runs recomp_image_verify before hashing and reports verify_ms.
+// --partitions also hashes the decrypted user data of every Wii partition
+// that can be decrypted without supplied keys (WIA/RVZ keep it), one
+// "partition=<n> type=<t> title=<id> size=<bytes> sha1=<hex>" line each.
 // prints "container=<name> size=<bytes> crc32=<hex> sha1=<hex>". Used by the
 // Python fixture test and for real-image container comparisons.
 #include "recomp_image/image.h"
@@ -60,15 +63,16 @@ struct Sha1 {
 
 int main(int argc, char **argv) {
     const char *path = nullptr, *cache = nullptr;
-    bool verify_first = false;
+    bool verify_first = false, partitions = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--verify")) verify_first = true;
+        else if (!std::strcmp(argv[i], "--partitions")) partitions = true;
         else if (!path) path = argv[i];
         else if (!cache) cache = argv[i];
         else path = nullptr, i = argc;
     }
     if (!path) {
-        std::fprintf(stderr, "usage: recomp_image_disc_hash <image> [verification-cache-dir] [--verify]\n");
+        std::fprintf(stderr, "usage: recomp_image_disc_hash <image> [verification-cache-dir] [--verify] [--partitions]\n");
         return 2;
     }
     char error[256] = {};
@@ -112,6 +116,35 @@ int main(int argc, char **argv) {
     std::printf("container=%s size=%" PRIu64 " crc32=%08x sha1=%s open_ms=%.0f verify_ms=%.0f hash_ms=%.0f verified=%d\n",
                 recomp_image_container(image), size, unsigned(crc), digest, open_ms, verify_ms, hash_ms,
                 recomp_image_restore_verified(image));
+    if (partitions) {
+        const int count = recomp_image_wii_partition_count(image);
+        for (int p = 0; p < count; ++p) {
+            uint32_t type = 0;
+            uint64_t user = 0;
+            char title[17] = {};
+            int decryptable = 0;
+            recomp_image_wii_partition_info(image, p, &type, &user, title, &decryptable);
+            if (!decryptable) {
+                std::printf("partition=%d type=%u title=%s size=%" PRIu64 " sha1=needs-key\n", p, unsigned(type), title, user);
+                continue;
+            }
+            Sha1 part;
+            const auto begun = std::chrono::steady_clock::now();
+            for (uint64_t at = 0; at < user;) {
+                const size_t take = static_cast<size_t>(user - at < buffer.size() ? user - at : buffer.size());
+                if (!recomp_image_wii_partition_read(image, p, at, buffer.data(), take, error, sizeof(error))) {
+                    std::printf("error=partition %d read failed at %" PRIu64 ": %s\n", p, at, error);
+                    recomp_image_close(image);
+                    return 1;
+                }
+                part.update(buffer.data(), take);
+                at += take;
+            }
+            part.finish(digest);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count();
+            std::printf("partition=%d type=%u title=%s size=%" PRIu64 " sha1=%s ms=%.0f\n", p, unsigned(type), title, user, digest, ms);
+        }
+    }
     recomp_image_close(image);
     return 0;
 }
