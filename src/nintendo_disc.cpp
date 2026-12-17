@@ -12,6 +12,7 @@
 #include "recomp_image/byte_source.hpp"
 #include "recomp_image/compressed_iso.hpp"
 #include "nintendo_internal.hpp"
+#include "host_path.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -1262,7 +1263,7 @@ std::string nkit_stamp_key(const std::filesystem::path &path, uint32_t crc, uint
     if (error) return {};
     std::ostringstream key;
     key << "recomp-image-nkit-verified-v1\n"
-        << (absolute.empty() ? path : absolute).generic_u8string() << "\n"
+        << utf8_bytes((absolute.empty() ? path : absolute).generic_u8string()) << "\n"
         << size << "\n" << mtime.time_since_epoch().count() << "\n";
     char tail[32];
     std::snprintf(tail, sizeof(tail), "%08X\n%llu\n", unsigned(crc), static_cast<unsigned long long>(restored));
