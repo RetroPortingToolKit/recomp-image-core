@@ -13,7 +13,7 @@
 
 namespace recomp_image {
 
-enum class TrackType { mode1, audio };
+enum class TrackType { mode1, audio, mode2 };
 
 struct Track {
     TrackType type;
@@ -47,6 +47,7 @@ public:
     RawSector read_raw(uint32_t lba);
     void read_raw(uint32_t lba, uint8_t sector[2352]);
     const uint8_t *view_raw(uint32_t lba) const;
+    // MODE2 tracks are available through the raw interfaces only.
     DataSector read_mode1(uint32_t lba);
     DiscFile root_directory();
     std::vector<DiscFile> read_directory(uint32_t lba, uint32_t size, unsigned first, unsigned limit);

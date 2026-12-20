@@ -156,6 +156,8 @@ CachedCueDisc::CachedCueDisc(const std::filesystem::path &cue)
                 track_type = TrackType::audio;
             else if (type == "MODE1/2352")
                 track_type = TrackType::mode1;
+            else if (type == "MODE2/2352")
+                track_type = TrackType::mode2;
             else
                 throw invalid();
         } else if (key == "INDEX") {
