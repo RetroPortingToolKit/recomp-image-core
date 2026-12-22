@@ -6,6 +6,7 @@
 // See wiiu_disc.hpp for the layout and the key contract.
 #include "recomp_image/wiiu_disc.hpp"
 #include "nintendo_internal.hpp"
+#include "host_path.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -37,7 +38,7 @@ std::string lower(std::string s) {
 // game_part1.wud opens the whole numbered set.
 std::vector<std::filesystem::path> wud_parts(const std::filesystem::path &path) {
     std::vector<std::filesystem::path> parts{path};
-    if (lower(path.filename().u8string()) != "game_part1.wud") return parts;
+    if (lower(utf8_bytes(path.filename().u8string())) != "game_part1.wud") return parts;
     for (int i = 2; i < 100; ++i) {
         const std::filesystem::path next = path.parent_path() / ("game_part" + std::to_string(i) + ".wud");
         std::error_code error;
