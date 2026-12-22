@@ -6,6 +6,12 @@
 
 namespace recomp_image {
 
+// C++20 changed u8string's code unit to char8_t. Keep the original
+// UTF-8 bytes for narrow API boundaries and serialized verification stamps.
+inline std::string utf8_bytes(const decltype(std::filesystem::path{}.u8string())& s) {
+    return {reinterpret_cast<const char*>(s.data()), s.size()};
+}
+
 // generic_string() can collapse a MinGW UNC root from "//server" to
 // "/server". Persist the native spelling, changing separators only on
 // Windows; a backslash in a POSIX filename is an ordinary character.
