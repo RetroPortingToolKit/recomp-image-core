@@ -1261,10 +1261,12 @@ std::string nkit_stamp_key(const std::filesystem::path &path, uint32_t crc, uint
     if (error) return {};
     const auto mtime = std::filesystem::last_write_time(path, error);
     if (error) return {};
+    // libc++ counts file time in __int128 on Windows, which streams cannot print.
+    const long long modified = static_cast<long long>(mtime.time_since_epoch().count());
     std::ostringstream key;
     key << "recomp-image-nkit-verified-v1\n"
         << utf8_bytes((absolute.empty() ? path : absolute).generic_u8string()) << "\n"
-        << size << "\n" << mtime.time_since_epoch().count() << "\n";
+        << size << "\n" << modified << "\n";
     char tail[32];
     std::snprintf(tail, sizeof(tail), "%08X\n%llu\n", unsigned(crc), static_cast<unsigned long long>(restored));
     key << tail;
