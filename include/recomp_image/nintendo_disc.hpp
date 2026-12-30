@@ -177,7 +177,8 @@ public:
     // Decrypted user data of partition `index`: offsets are within
     // [0, user_size). Throws, naming the missing key, when not decryptable;
     // throws when a supplied common key does not decrypt the partition
-    // (its first cluster's H0 hash does not match). Clusters a sparse
+    // (first-cluster H0), or any accessed encrypted cluster fails its H0,
+    // H1 or H2 check. LBA counts 0x8000-byte disc clusters. Clusters a sparse
     // container omits read as zero.
     void read_wii_partition(size_t index, uint64_t at, void *destination, uint64_t bytes);
     struct Layer;
