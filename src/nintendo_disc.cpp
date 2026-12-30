@@ -1369,6 +1369,36 @@ void NintendoDisc::open_wii() {
             wii_->entries.push_back(std::move(entry));
         }
     }
+    // A dual-layer data partition can report a short cluster count even
+    // though its last file belongs to the declared title content. Resolve
+    // the physical limit only after reading all four partition tables.
+    for (auto &p : partitions_) {
+        if (p.type != 0 || p.data_size <= kWiiSingleLayerSize || p.data_offset - p.offset < 0x2c0)
+            continue;
+        uint64_t limit = layer_->size();
+        for (const auto &next : partitions_)
+            if (next.offset > p.offset) limit = std::min(limit, next.offset);
+        if (limit <= p.data_offset || limit - p.data_offset <= p.data_size) continue;
+
+        unsigned char descriptor[8];
+        layer_->read_checked(p.offset + 0x2a4, descriptor, sizeof(descriptor));
+        const uint64_t length = be32(descriptor);
+        const uint64_t offset = uint64_t(be32(descriptor + 4)) << 2;
+        const uint64_t header = p.data_offset - p.offset;
+        if (offset < 0x2c0 || offset > header || length < 0x208 || length > header - offset)
+            continue;
+        unsigned char tmd[0x208], title[8];
+        layer_->read_checked(p.offset + offset, tmd, sizeof(tmd));
+        layer_->read_checked(p.offset + 0x1dc, title, sizeof(title));
+        if (be32(tmd) != 0x10001 || be16(tmd + 0x1de) != 1 ||
+            std::memcmp(title, tmd + 0x18c, sizeof(title)) != 0)
+            continue;
+        const uint64_t bytes = be64(tmd + 0x1ec);
+        if (bytes <= p.user_size || bytes > (limit - p.data_offset) / kWiiCluster * kWiiClusterData)
+            continue;
+        p.data_size = ((bytes - 1) / kWiiClusterData + 1) * kWiiCluster;
+        p.user_size = bytes;
+    }
     refresh_wii_keys();
 }
 
