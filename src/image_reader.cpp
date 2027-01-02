@@ -443,6 +443,7 @@ bool ImageReader::Open(const std::string& filename) {
             bin_files.push_back(f.path.string());
         }
         pending_tracks = sheet.tracks;
+        cue_without_gaps_ = !sheet.names_gap;
     } else {
         bin_files.push_back(filename);
     }
@@ -618,6 +619,7 @@ void ImageReader::Close() {
     segments_.clear();
     spans_.clear();
     disc_sector_count_ = 0;
+    cue_without_gaps_ = false;
     tracks_.clear();
     subq_replacements_.clear();
     bin_path_.clear();
@@ -949,6 +951,29 @@ bool ImageReader::TrackIsAudio(int track) const {
         if (t.number == track) return t.is_audio;
     }
     return false;
+}
+
+int ImageReader::FindUnnamedGaps() {
+    constexpr uint32_t GAP = 2 * CD_FRAMES_PER_SECOND;
+    if (!is_open_ || !cue_without_gaps_) return 0;
+    int found = 0;
+    uint8_t sector[RAW_SECTOR_SIZE];
+    for (size_t i = 1; i < tracks_.size(); ++i) {
+        CDTrack& track = tracks_[i];
+        // The track before keeps at least one sector of its own.
+        if (!track.is_audio || track.pregap_lba != track.start_lba ||
+            track.start_lba <= tracks_[i - 1].start_lba + GAP)
+            continue;
+        const uint32_t gap = track.start_lba - GAP;
+        uint32_t lba = gap;
+        while (lba < track.start_lba && ReadRawSector(lba, sector) &&
+               std::all_of(sector, sector + RAW_SECTOR_SIZE, [](uint8_t b) { return b == 0; }))
+            ++lba;
+        if (lba < track.start_lba) continue;
+        track.pregap_lba = gap;
+        ++found;
+    }
+    return found;
 }
 
 RootDirectoryInfo ImageReader::GetRootDirectory() const {

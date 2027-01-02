@@ -236,6 +236,18 @@ public:
     bool     TrackIsAudio(int track) const;
 
     /**
+     * For a mounted CUE that names no gap at all (no INDEX 00, PREGAP or
+     * POSTGAP line) but may store the usual two-second gaps: an audio track
+     * whose last 150 sectors before INDEX 01 are all digital zero gets them as
+     * its index 0. This is a guess, since a dump cannot tell a gap from a
+     * silent ending, so Open() does not do it. Only TrackPregapLBA() and the
+     * generated subchannel Q change. Track starts, sectors and the disc's
+     * length do not.
+     * @return number of tracks that got a gap
+     */
+    int FindUnnamedGaps();
+
+    /**
      * Get root directory information
      * @return RootDirectoryInfo containing LBA and size
      */
@@ -318,6 +330,7 @@ private:
     std::vector<BinSegment> segments_;  // cue FILE entries in disc order; >=1 after Open()
     std::vector<BinSpan> spans_;        // disc layout over segments_ + cue gaps
     uint32_t disc_sector_count_ = 0;    // BIN/CUE: end of the last span
+    bool cue_without_gaps_ = false;     // a CUE with no INDEX 00/PREGAP/POSTGAP line
     std::unique_ptr<CHDState> chd_; // present only for a directly mounted CHD
     std::unique_ptr<CompressedIso> cso_; // present only for a CISO/ZISO image
     std::unique_ptr<NintendoDisc> nintendo_; // present only for a GameCube/Wii disc

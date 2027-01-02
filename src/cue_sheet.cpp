@@ -195,12 +195,14 @@ CueSheet parse_cue_sheet(const fs::path& cue_path) {
                 ((uint64_t)mm * 60 + (uint32_t)ss) * 75 + (uint32_t)ff <= UINT32_MAX;
         };
         if (std::sscanf(upper.c_str(), " PREGAP %d:%d:%d", &mm, &ss, &ff) == 3) {
+            sheet.names_gap = true;
             if (!valid_time()) { sheet.valid=false; continue; }
             if (cur_track_num >= 1)
                 cur_pregap = (uint32_t)((((uint64_t)mm * 60 + (uint32_t)ss) * 75) + (uint32_t)ff);
             continue;
         }
         if (std::sscanf(upper.c_str(), " POSTGAP %d:%d:%d", &mm, &ss, &ff) == 3) {
+            sheet.names_gap = true;
             if (!valid_time()) { sheet.valid=false; continue; }
             if (last_pushed_track >= 0 && !sheet.tracks.empty() &&
                 sheet.tracks.back().number == last_pushed_track)
@@ -212,6 +214,7 @@ CueSheet parse_cue_sheet(const fs::path& cue_path) {
             if (!valid_time()) { sheet.valid=false; continue; }
             const uint32_t index_lba = (uint32_t)((((uint64_t)mm * 60 + (uint32_t)ss) * 75) + (uint32_t)ff);
             if (idx == 0) {
+                sheet.names_gap = true;
                 cur_index00     = index_lba;
                 cur_has_index00 = true;
                 continue;

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -102,6 +103,108 @@ static void check_same_disc(const fs::path& a_cue, const fs::path& b_cue) {
         }
     }
     CHECK(!a.ReadRawSector(a.GetSectorCount(), ra));
+}
+
+// A CUE that names no gap, over dumps that store one.
+static void check_unnamed_gaps(const fs::path& dir) {
+    // Data 0..199, a silent gap 200..349, track 2 350..449 (shorter than a gap),
+    // silence 450..599, track 3 600..799, silence 800..949, track 4 950..959.
+    const auto write_disc = [&](long odd_byte) {
+        std::vector<uint8_t> markers(960, 0x11);
+        for (int i = 200; i < 950; ++i)
+            markers[i] = i < 350 || (i >= 450 && i < 600) || i >= 800 ? 0 : 0x22;
+        write_bin(dir / "gaps.bin", markers);
+        if (odd_byte >= 0) {
+            std::fstream f(dir / "gaps.bin", std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(odd_byte);
+            f.put(1);
+        }
+    };
+    const auto cue = [&](const char* line2, const char* line3, const char* end) {
+        const std::string text = std::string("FILE \"gaps.bin\" BINARY\n"
+            "  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+            "  TRACK 02 AUDIO\n") + line2 + "    INDEX 01 00:04:50\n"
+            "  TRACK 03 AUDIO\n" + line3 + "    INDEX 01 00:08:00\n"
+            "  TRACK 04 AUDIO\n    INDEX 01 00:12:50\n" + end;
+        write_text(dir / "gaps.cue", text.c_str());
+    };
+    const auto check = [&](int found, uint32_t gap2, uint32_t gap3, uint32_t gap4, uint32_t added = 0) {
+        recomp_image::ImageReader r, plain;
+        CHECK(r.Open((dir / "gaps.cue").string()) && plain.Open((dir / "gaps.cue").string()));
+        CHECK(r.FindUnnamedGaps() == found);
+        CHECK(r.FindUnnamedGaps() == 0);
+        const uint32_t gap[] = {0, gap2, gap3, gap4}, start[] = {0, 350, 600 + added, 950 + added};
+        CHECK(r.GetSectorCount() == 960 + added);
+        for (int t = 1; t <= 4; ++t) {
+            CHECK(r.TrackPregapLBA(t) == gap[t - 1]);
+            CHECK(r.TrackStartLBA(t) == start[t - 1] && plain.TrackStartLBA(t) == start[t - 1]);
+        }
+        if (!found) return;
+        uint8_t a[2352], b[2352];
+        for (uint32_t lba = 0; lba < 960; ++lba)
+            CHECK(r.ReadRawSector(lba, a) && plain.ReadRawSector(lba, b) && !std::memcmp(a, b, sizeof a));
+    };
+
+    write_disc(-1);
+    cue("", "", "");
+    check(3, 200, 450, 800);
+    {
+        recomp_image::ImageReader r;    // the guess is the caller's choice
+        CHECK(r.Open((dir / "gaps.cue").string()));
+        CHECK(r.TrackPregapLBA(2) == 350 && r.TrackPregapLBA(3) == 600);
+        CHECK(r.FindUnnamedGaps() == 3);
+        const uint8_t first[10] = {0x01, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x50};
+        const uint8_t before[10] = {0x41, 0x01, 0x01, 0x00, 0x02, 0x49, 0x00, 0x00, 0x04, 0x49};
+        check_subq(r, 200, first);
+        check_subq(r, 199, before);
+    }
+    // Any gap line, also one for another track or of length zero, is an answer.
+    cue("    INDEX 00 00:02:50\n", "", "");
+    check(0, 200, 600, 950);
+    cue("", "    PREGAP 00:00:10\n", "");
+    check(0, 350, 600, 960, 10);
+    cue("    PREGAP 00:00:00\n", "", "");
+    check(0, 350, 600, 950);
+    cue("", "", "    POSTGAP 00:00:00\n");
+    check(0, 350, 600, 950);
+
+    // One sample that is not zero, in the first and in the last sector of a gap.
+    cue("", "", "");
+    write_disc(200L * 2352);
+    check(2, 350, 450, 800);
+    write_disc(600L * 2352 - 1);
+    check(2, 200, 600, 800);
+
+    // A track of 150 sectors or less before INDEX 01 cannot hold a gap.
+    write_bin(dir / "gaps.bin", std::vector<uint8_t>(500, 0));
+    write_text(dir / "gaps.cue", "FILE \"gaps.bin\" BINARY\n"
+               "  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n"
+               "  TRACK 02 AUDIO\n    INDEX 01 00:02:00\n"
+               "  TRACK 03 AUDIO\n    INDEX 01 00:03:00\n"
+               "  TRACK 04 AUDIO\n    INDEX 01 00:05:01\n");
+    {
+        recomp_image::ImageReader r;
+        CHECK(r.Open((dir / "gaps.cue").string()));
+        CHECK(r.FindUnnamedGaps() == 1);
+        CHECK(r.TrackPregapLBA(1) == 0 && r.TrackPregapLBA(2) == 150 && r.TrackPregapLBA(3) == 225);
+        CHECK(r.TrackPregapLBA(4) == 226 && r.TrackStartLBA(4) == 376);
+    }
+    // One file per track, the gap at the end of the file before.
+    write_bin(dir / "gaps.bin", std::vector<uint8_t>(200, 0));
+    write_bin(dir / "last.bin", run(1, 3));
+    write_text(dir / "gaps.cue", "FILE \"gaps.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+               "FILE \"last.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n");
+    {
+        recomp_image::ImageReader r;
+        CHECK(r.Open((dir / "gaps.cue").string()));
+        CHECK(r.FindUnnamedGaps() == 1);
+        CHECK(r.TrackPregapLBA(2) == 50 && r.TrackStartLBA(2) == 200);
+    }
+    // No CUE, nothing to guess from.
+    write_bin(dir / "none.bin", run(1, 3));
+    recomp_image::ImageReader bare;
+    CHECK(bare.Open((dir / "none.bin").string()));
+    CHECK(bare.FindUnnamedGaps() == 0);
 }
 
 int main() {
@@ -241,6 +344,8 @@ int main() {
         CHECK(r.TrackStartLBA(3) == 11);
         CHECK(r.GetSectorCount() == 13);
     }
+
+    check_unnamed_gaps(dir);
 
     fs::remove_all(dir);
     if (g_failures) {

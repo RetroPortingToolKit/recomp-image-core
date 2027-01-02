@@ -56,6 +56,7 @@ struct CueTrackRef {
 struct CueSheet {
     bool valid = true; // false for recognized malformed records/timestamps
     bool opened = false;   // the .cue itself was readable
+    bool names_gap = false; // has an INDEX 00, PREGAP or POSTGAP line
 
     std::vector<CueFileRef>  files;   // in cue order
     std::vector<CueTrackRef> tracks;  // in cue order
